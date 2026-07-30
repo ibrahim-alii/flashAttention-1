@@ -1,0 +1,30 @@
+# build output
+build/
+flashattn
+flashattn.exe
+*.o
+*.obj
+*.exe
+*.exp
+*.lib
+*.dll
+*.pdb
+*.ilk
+
+clones/
+
+# profiler output
+*.ncu-rep
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# notes
+docs/
+
+# editor / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
