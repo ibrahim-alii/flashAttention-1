@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Validate CUDA attention variants against PyTorch's math SDPA backend."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import torch
+import torch.nn.functional as functional
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+
+CASES = (
+    (1, 2, 17, 32, False),
+    (1, 2, 33, 32, True),
+    (1, 2, 65, 64, False),
+    (1, 2, 65, 64, True),
+    (2, 3, 33, 128, True),
+)
+VARIANTS = ("naive", "flash_v1", "flash_v2")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=Path("build/Release/flashattn.exe"),
+        help="flashattn executable (default: build/Release/flashattn.exe)",
+    )
+    parser.add_argument(
+        "--variant",
+        choices=(*VARIANTS, "all"),
+        default="all",
+        help="variant to validate (default: all)",
+    )
+    parser.add_argument("--atol", type=float, default=1e-4)
+    parser.add_argument("--rtol", type=float, default=1e-3)
+    return parser.parse_args()
+
+
+def write_tensor(path: Path, tensor: torch.Tensor) -> None:
+    path.write_bytes(tensor.detach().cpu().contiguous().numpy().tobytes())
+
+
+def read_output(path: Path, shape: tuple[int, int, int, int]) -> torch.Tensor:
+    expected_values = math.prod(shape)
+    expected_bytes = expected_values * 4
+    if not path.is_file() or path.stat().st_size != expected_bytes:
+        raise RuntimeError(
+            f"{path} has {path.stat().st_size if path.exists() else 0} bytes; "
+            f"expected {expected_bytes}"
+        )
+    raw = torch.from_file(str(path), shared=False, size=expected_values,
+                          dtype=torch.float32)
+    return raw.reshape(shape)
+
+
+def pytorch_reference(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool
+) -> torch.Tensor:
+    # Force the unfused math implementation so this is an independent oracle.
+    with sdpa_kernel(SDPBackend.MATH):
+        return functional.scaled_dot_product_attention(
+            q.cuda(), k.cuda(), v.cuda(), dropout_p=0.0, is_causal=causal
+        ).cpu()
+
+
+def run_case(
+    binary: Path,
+    variant: str,
+    shape: tuple[int, int, int, int],
+    causal: bool,
+    atol: float,
+    rtol: float,
+    case_index: int,
+) -> bool:
+    b, h, n, d = shape
+    torch.manual_seed(20260914 + case_index)
+    q = torch.randn(shape, dtype=torch.float32)
+    k = torch.randn(shape, dtype=torch.float32)
+    v = torch.randn(shape, dtype=torch.float32)
+    reference = pytorch_reference(q, k, v, causal)
+
+    with tempfile.TemporaryDirectory(prefix="flashattn-pytorch-") as temporary:
+        input_dir = Path(temporary)
+        output_path = input_dir / "O.bin"
+        write_tensor(input_dir / "Q.bin", q)
+        write_tensor(input_dir / "K.bin", k)
+        write_tensor(input_dir / "V.bin", v)
+        command = [
+            str(binary), "--variant", variant, "--B", str(b), "--H", str(h),
+            "--N", str(n), "--d", str(d), "--input-dir", str(input_dir),
+            "--output", str(output_path), "--run-only",
+        ]
+        if causal:
+            command.append("--causal")
+        subprocess.run(command, check=True)
+        output = read_output(output_path, shape)
+
+    absolute = (output - reference).abs()
+    max_abs = absolute.max().item()
+    max_rel = (absolute / reference.abs().clamp_min(1e-8)).max().item()
+    passed = torch.allclose(output, reference, atol=atol, rtol=rtol)
+    print(
+        f"{variant:9s} B={b} H={h} N={n} d={d} causal={causal} "
+        f"max_abs={max_abs:.3e} max_rel={max_rel:.3e} "
+        f"{'PASS' if passed else 'FAIL'}"
+    )
+    return passed
+
+
+def main() -> int:
+    args = parse_args()
+    if not args.binary.is_file():
+        print(f"error: executable not found: {args.binary}", file=sys.stderr)
+        return 2
+    if not torch.cuda.is_available():
+        print("error: PyTorch CUDA is required for this validator", file=sys.stderr)
+        return 2
+
+    variants = VARIANTS if args.variant == "all" else (args.variant,)
+    succeeded = True
+    for variant in variants:
+        for case_index, (b, h, n, d, causal) in enumerate(CASES):
+            succeeded &= run_case(
+                args.binary, variant, (b, h, n, d), causal,
+                args.atol, args.rtol, case_index,
+            )
+    return 0 if succeeded else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

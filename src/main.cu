@@ -1,222 +1,393 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <string>
 #include <vector>
+#include <functional>
+#ifdef _WIN32
+  #include <direct.h>
+#else
+  #include <sys/stat.h>
+#endif
 #include "common.h"
 #include "reference.h"
 #include "attention.h"
 
-struct DeviceBuffers {
-    float *Q = nullptr, *K = nullptr, *V = nullptr;
-    float *O = nullptr, *l = nullptr, *m = nullptr;
-    float *S = nullptr;   
+#define SUITE_VERSION "v2"
 
-    void alloc(const AttnShape& s, bool with_scratch) {
+struct DeviceBuffers {
+    float *Q = nullptr, *K = nullptr, *V = nullptr, *O = nullptr;
+    float *l = nullptr, *m = nullptr, *S = nullptr;
+
+    void alloc(const AttnShape& s, bool need_score, bool need_v1_state) {
         const size_t qkv = (size_t)s.qkv_elems() * sizeof(float);
-        const size_t lm  = (size_t)s.lm_elems()  * sizeof(float);
-        CUDA_CHECK(cudaMalloc(&Q, qkv));
-        CUDA_CHECK(cudaMalloc(&K, qkv));
-        CUDA_CHECK(cudaMalloc(&V, qkv));
-        CUDA_CHECK(cudaMalloc(&O, qkv));
-        CUDA_CHECK(cudaMalloc(&l, lm));
-        CUDA_CHECK(cudaMalloc(&m, lm));
-        if (with_scratch)
-            CUDA_CHECK(cudaMalloc(&S, (size_t)s.score_elems() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&Q, qkv)); CUDA_CHECK(cudaMalloc(&K, qkv));
+        CUDA_CHECK(cudaMalloc(&V, qkv)); CUDA_CHECK(cudaMalloc(&O, qkv));
+        if (need_v1_state) {
+            const size_t lm = (size_t)s.lm_elems() * sizeof(float);
+            CUDA_CHECK(cudaMalloc(&l, lm)); CUDA_CHECK(cudaMalloc(&m, lm));
+        }
+        if (need_score) CUDA_CHECK(cudaMalloc(&S, (size_t)s.score_elems() * sizeof(float)));
     }
+
     void free_all() {
-        cudaFree(Q); cudaFree(K); cudaFree(V);
-        cudaFree(O); cudaFree(l); cudaFree(m); cudaFree(S);
+        if (Q) CUDA_CHECK(cudaFree(Q)); if (K) CUDA_CHECK(cudaFree(K));
+        if (V) CUDA_CHECK(cudaFree(V)); if (O) CUDA_CHECK(cudaFree(O));
+        if (l) CUDA_CHECK(cudaFree(l)); if (m) CUDA_CHECK(cudaFree(m));
+        if (S) CUDA_CHECK(cudaFree(S));
         Q = K = V = O = l = m = S = nullptr;
     }
 };
 
-static bool run_correctness(const AttnShape& s) {
-    printf("  shape B=%d H=%d N=%d d=%d causal=%d\n",
-           s.B, s.H, s.N, s.d, (int)s.causal);
+enum class Variant { all, naive, flash_v1, flash_v2 };
 
-    const long long n = s.qkv_elems();
-    std::vector<float> hQ(n), hK(n), hV(n);
-    std::vector<float> hRef(n), hNaive(n), hFlash(n);
-
-    fill_random(hQ.data(), n, 1u);
-    fill_random(hK.data(), n, 2u);
-    fill_random(hV.data(), n, 3u);
-
-    attention_reference(hQ.data(), hK.data(), hV.data(), hRef.data(), s);
-
-    DeviceBuffers buf;
-    buf.alloc(s, true);
-    const size_t bytes = (size_t)n * sizeof(float);
-    CUDA_CHECK(cudaMemcpy(buf.Q, hQ.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(buf.K, hK.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(buf.V, hV.data(), bytes, cudaMemcpyHostToDevice));
-
-    launch_naive_attention(buf.Q, buf.K, buf.V, buf.O, buf.S, s);
-    CUDA_CHECK_KERNEL();
-    CUDA_CHECK(cudaMemcpy(hNaive.data(), buf.O, bytes, cudaMemcpyDeviceToHost));
-
-    launch_flash_attention_v1(buf.Q, buf.K, buf.V, buf.O, buf.l, buf.m, s);
-    CUDA_CHECK_KERNEL();
-    CUDA_CHECK(cudaMemcpy(hFlash.data(), buf.O, bytes, cudaMemcpyDeviceToHost));
-
-    buf.free_all();
-
-    MaxError en = compare(hNaive.data(), hRef.data(), n);
-    MaxError ef = compare(hFlash.data(), hRef.data(), n);
-
-    printf("    naive  vs cpu-ref : max_abs=%.3e max_rel=%.3e  %s\n",
-           en.max_abs, en.max_rel, en.bad ? "FAIL" : "ok");
-    printf("    flash  vs cpu-ref : max_abs=%.3e max_rel=%.3e  %s\n",
-           ef.max_abs, ef.max_rel, ef.bad ? "FAIL" : "ok");
-    if (en.bad) printf("      %lld / %lld elements out of tolerance\n", en.bad, en.total);
-    if (ef.bad) printf("      %lld / %lld elements out of tolerance\n", ef.bad, ef.total);
-
-    return en.bad == 0 && ef.bad == 0;
+static const char* variant_name(Variant v) {
+    switch (v) {
+    case Variant::naive: return "naive";
+    case Variant::flash_v1: return "flash_v1";
+    case Variant::flash_v2: return "flash_v2";
+    default: return "all";
+    }
 }
 
-static void run_benchmark(const AttnShape& s, int iters, bool include_naive) {
+static bool parse_variant(const char* text, Variant* out) {
+    if (!strcmp(text, "all")) *out = Variant::all;
+    else if (!strcmp(text, "naive")) *out = Variant::naive;
+    else if (!strcmp(text, "flash_v1")) *out = Variant::flash_v1;
+    else if (!strcmp(text, "flash_v2")) *out = Variant::flash_v2;
+    else return false;
+    return true;
+}
+
+static bool enabled(Variant selected, Variant candidate) {
+    return selected == Variant::all || selected == candidate;
+}
+
+static std::string read_command(const char* cmd, const char* fallback) {
+#ifdef _WIN32
+    FILE* f = _popen(cmd, "r");
+#else
+    FILE* f = popen(cmd, "r");
+#endif
+    if (!f) return fallback;
+    char buffer[256] = {};
+    const char* got = fgets(buffer, sizeof(buffer), f);
+#ifdef _WIN32
+    _pclose(f);
+#else
+    pclose(f);
+#endif
+    if (!got) return fallback;
+    std::string value(buffer);
+    while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) value.pop_back();
+    return value.empty() ? fallback : value;
+}
+
+struct RunEnv { std::string gpu, cuda, git_commit; };
+
+static RunEnv probe_env(const cudaDeviceProp& prop) {
+    RunEnv env;
+    env.gpu = prop.name;
+    int runtime = 0;
+    CUDA_CHECK(cudaRuntimeGetVersion(&runtime));
+    char version[32];
+    snprintf(version, sizeof(version), "%d.%d", runtime / 1000, (runtime % 1000) / 10);
+    env.cuda = version;
+#ifdef _WIN32
+    const char* redirect = "2>nul";
+#else
+    const char* redirect = "2>/dev/null";
+#endif
+    const std::string git_head = std::string("git rev-parse --short HEAD ") + redirect;
+    const std::string git_status = std::string("git status --porcelain ") + redirect;
+    env.git_commit = read_command(git_head.c_str(), "unknown");
+    if (!read_command(git_status.c_str(), "").empty() && env.git_commit != "unknown")
+        env.git_commit += "-dirty";
+    return env;
+}
+
+static bool read_binary(const std::string& path, float* dst, size_t bytes) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    const bool ok = fread(dst, 1, bytes, f) == bytes;
+    fclose(f);
+    return ok;
+}
+
+static bool write_binary(const char* path, const float* src, size_t bytes) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    const bool ok = fwrite(src, 1, bytes, f) == bytes;
+    fclose(f);
+    return ok;
+}
+
+struct BenchVariant {
+    Variant variant;
+    std::function<void()> launch;
+    TimeStats stats;
+    double checksum = 0.0;
+};
+
+struct BenchOptions {
+    int iters = 50;
+    int warmup_iters = 20;
+    Variant selected = Variant::all;
+    const char* csv_path = nullptr;
+    const char* label = "unlabeled";
+};
+
+static bool run_one(Variant variant, DeviceBuffers& buf, const AttnShape& s) {
+    if (variant == Variant::naive)
+        launch_naive_attention(buf.Q, buf.K, buf.V, buf.O, buf.S, s);
+    else if (variant == Variant::flash_v1)
+        launch_flash_attention_v1(buf.Q, buf.K, buf.V, buf.O, buf.l, buf.m, s);
+    else if (variant == Variant::flash_v2) {
+        if (!flash_v2_supported(s.d)) return false;
+        launch_flash_attention_v2(buf.Q, buf.K, buf.V, buf.O, s);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool run_correctness(const AttnShape& s, Variant selected) {
+    printf("  shape B=%d H=%d N=%d d=%d causal=%d\n", s.B, s.H, s.N, s.d, (int)s.causal);
     const long long n = s.qkv_elems();
-    std::vector<float> hQ(n), hK(n), hV(n);
-    fill_random(hQ.data(), n, 11u);
-    fill_random(hK.data(), n, 22u);
-    fill_random(hV.data(), n, 33u);
-
-    const double scratch_mb = (double)s.score_elems() * sizeof(float) / (1024.0 * 1024.0);
-    printf("  naive N x N scratch buffer: %.1f MB\n", scratch_mb);
-    printf("  flash N x N scratch buffer: 0.0 MB  (never materialized)\n");
-
-    DeviceBuffers buf;
-    buf.alloc(s, include_naive);
     const size_t bytes = (size_t)n * sizeof(float);
-    CUDA_CHECK(cudaMemcpy(buf.Q, hQ.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(buf.K, hK.data(), bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(buf.V, hV.data(), bytes, cudaMemcpyHostToDevice));
-
-    const double gflop = s.flops() / 1e9;
-    GpuTimer timer;
-
-    const int warmup = 5;
-
-    if (include_naive) {
-        for (int i = 0; i < warmup; ++i)
-            launch_naive_attention(buf.Q, buf.K, buf.V, buf.O, buf.S, s);
-        CUDA_CHECK_KERNEL();
-
-        std::vector<float> times;
-        times.reserve(iters);
-        for (int i = 0; i < iters; ++i) {
-            timer.start();
-            launch_naive_attention(buf.Q, buf.K, buf.V, buf.O, buf.S, s);
-            times.push_back(timer.stop());
+    std::vector<float> q(n), k(n), v(n), reference(n), output(n);
+    fill_random(q.data(), n, 1u); fill_random(k.data(), n, 2u); fill_random(v.data(), n, 3u);
+    attention_reference(q.data(), k.data(), v.data(), reference.data(), s);
+    const bool use_naive = enabled(selected, Variant::naive);
+    const bool use_v1 = enabled(selected, Variant::flash_v1);
+    DeviceBuffers buf;
+    buf.alloc(s, use_naive, use_v1);
+    CUDA_CHECK(cudaMemcpy(buf.Q, q.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(buf.K, k.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(buf.V, v.data(), bytes, cudaMemcpyHostToDevice));
+    bool ok = true;
+    const Variant variants[] = {Variant::naive, Variant::flash_v1, Variant::flash_v2};
+    for (Variant variant : variants) {
+        if (!enabled(selected, variant)) continue;
+        if (variant == Variant::flash_v2 && !flash_v2_supported(s.d)) {
+            printf("    flash_v2 skipped: d=%d is unsupported\n", s.d);
+            continue;
         }
-        const float ms = median_of(times);
-        printf("  naive : %8.3f ms   %7.2f GFLOP/s\n", ms, gflop / (ms / 1000.0));
+        run_one(variant, buf, s);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(output.data(), buf.O, bytes, cudaMemcpyDeviceToHost));
+        const MaxError error = compare(output.data(), reference.data(), n);
+        printf("    %-8s vs cpu-ref : max_abs=%.3e max_rel=%.3e  %s\n",
+               variant_name(variant), error.max_abs, error.max_rel, error.bad ? "FAIL" : "ok");
+        ok &= error.bad == 0;
     }
-
-    for (int i = 0; i < warmup; ++i)
-        launch_flash_attention_v1(buf.Q, buf.K, buf.V, buf.O, buf.l, buf.m, s);
-    CUDA_CHECK_KERNEL();
-
-    std::vector<float> times;
-    times.reserve(iters);
-    for (int i = 0; i < iters; ++i) {
-        timer.start();
-        launch_flash_attention_v1(buf.Q, buf.K, buf.V, buf.O, buf.l, buf.m, s);
-        times.push_back(timer.stop());
-    }
-    const float ms = median_of(times);
-    printf("  flash : %8.3f ms   %7.2f GFLOP/s\n", ms, gflop / (ms / 1000.0));
-
     buf.free_all();
+    return ok;
 }
+
+static void ensure_parent_dir(const char* path) {
+    std::string text(path);
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '/' && text[i] != '\\') continue;
+        const std::string dir = text.substr(0, i);
+        if (dir.empty()) continue;
+#ifdef _WIN32
+        _mkdir(dir.c_str());
+#else
+        mkdir(dir.c_str(), 0755);
+#endif
+    }
+}
+
+#define CSV_HEADER "kernel,B,H,N,d,causal,dtype,warmup_iters,benchmark_iters," \
+                   "median_ms,min_ms,p90_ms,gflops,max_abs_error,max_rel_error," \
+                   "checksum,gpu,cuda_version,git_commit,label"
+
+static bool csv_header_matches(const char* path, bool* exists) {
+    FILE* f = fopen(path, "r");
+    *exists = f != nullptr;
+    if (!f) return true;
+    char line[1024] = {};
+    const char* got = fgets(line, sizeof(line), f);
+    fclose(f);
+    if (!got) return true;
+    std::string header(line);
+    while (!header.empty() && (header.back() == '\n' || header.back() == '\r')) header.pop_back();
+    return header == CSV_HEADER;
+}
+
+static bool append_csv_row(const BenchOptions& opt, const RunEnv& env,
+                           const AttnShape& s, const BenchVariant& variant) {
+    if (!opt.csv_path) return true;
+    bool exists = false;
+    if (!csv_header_matches(opt.csv_path, &exists)) {
+        fprintf(stderr, "error: %s has an older schema; move it aside and re-baseline\n", opt.csv_path);
+        return false;
+    }
+    if (!exists) ensure_parent_dir(opt.csv_path);
+    FILE* f = fopen(opt.csv_path, "a");
+    if (!f) return false;
+    if (!exists) fprintf(f, "%s\n", CSV_HEADER);
+    const double gflops = s.flops() / 1e9 / (variant.stats.median_ms / 1000.0);
+    fprintf(f, "%s,%d,%d,%d,%d,%d,fp32,%d,%d,%.5f,%.5f,%.5f,%.2f,NA,NA,%.6e,\"%s\",%s,%s,%s\n",
+            variant_name(variant.variant), s.B, s.H, s.N, s.d, (int)s.causal,
+            opt.warmup_iters, opt.iters, variant.stats.median_ms, variant.stats.min_ms,
+            variant.stats.p90_ms, gflops, variant.checksum, env.gpu.c_str(), env.cuda.c_str(),
+            env.git_commit.c_str(), opt.label);
+    fclose(f);
+    return true;
+}
+
+static bool run_benchmark(const AttnShape& s, const BenchOptions& opt, const RunEnv& env) {
+    const bool use_naive = enabled(opt.selected, Variant::naive);
+    const bool use_v1 = enabled(opt.selected, Variant::flash_v1);
+    const bool use_v2 = enabled(opt.selected, Variant::flash_v2) && flash_v2_supported(s.d);
+    if (enabled(opt.selected, Variant::flash_v2) && !flash_v2_supported(s.d)) {
+        fprintf(stderr, "flash_v2 does not support d=%d\n", s.d);
+        return false;
+    }
+    const long long n = s.qkv_elems();
+    const size_t bytes = (size_t)n * sizeof(float);
+    std::vector<float> q(n), k(n), v(n), output(n);
+    fill_random(q.data(), n, 11u); fill_random(k.data(), n, 22u); fill_random(v.data(), n, 33u);
+    DeviceBuffers buf;
+    buf.alloc(s, use_naive, use_v1);
+    CUDA_CHECK(cudaMemcpy(buf.Q, q.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(buf.K, k.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(buf.V, v.data(), bytes, cudaMemcpyHostToDevice));
+    std::vector<BenchVariant> variants;
+    if (use_naive) variants.push_back({Variant::naive, [&] { run_one(Variant::naive, buf, s); }});
+    if (use_v1) variants.push_back({Variant::flash_v1, [&] { run_one(Variant::flash_v1, buf, s); }});
+    if (use_v2) variants.push_back({Variant::flash_v2, [&] { run_one(Variant::flash_v2, buf, s); }});
+    for (int warmup = 0; warmup < opt.warmup_iters; ++warmup) {
+        for (size_t i = 0; i < variants.size(); ++i) variants[(warmup + i) % variants.size()].launch();
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    std::vector<std::vector<float>> samples(variants.size());
+    for (auto& values : samples) values.reserve(opt.iters);
+    GpuTimer timer;
+    for (int iteration = 0; iteration < opt.iters; ++iteration) {
+        for (size_t i = 0; i < variants.size(); ++i) {
+            const size_t index = (iteration + i) % variants.size();
+            timer.start(); variants[index].launch(); samples[index].push_back(timer.stop());
+        }
+    }
+    for (size_t i = 0; i < variants.size(); ++i) variants[i].stats = summarize(samples[i]);
+    bool csv_ok = true;
+    for (auto& variant : variants) {
+        variant.launch(); CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(output.data(), buf.O, bytes, cudaMemcpyDeviceToHost));
+        variant.checksum = checksum_of(output.data(), n);
+        const double gflops = s.flops() / 1e9 / (variant.stats.median_ms / 1000.0);
+        printf("  %-8s %8.3f ms  %8.2f GFLOP/s  (min %.3f p90 %.3f)\n",
+               variant_name(variant.variant), variant.stats.median_ms, gflops,
+               variant.stats.min_ms, variant.stats.p90_ms);
+        csv_ok &= append_csv_row(opt, env, s, variant);
+    }
+    buf.free_all();
+    return csv_ok;
+}
+
+struct SuiteEntry { AttnShape shape; int iters; int warmup; };
+static const SuiteEntry kSuite[] = {
+    {{4, 8,  512,  64, false}, 100, 30}, {{4, 8, 1024,  64, false}, 50, 20},
+    {{4, 8, 2048,  64, false},  20, 10}, {{4, 8, 4096,  64, false}, 10, 5},
+    {{4, 8, 2048,  64, true },  20, 10}, {{4, 8, 1024, 128, false}, 20, 10},
+};
 
 static void usage(const char* prog) {
     printf("usage: %s [options]\n"
-           "  --B N          batch size            (default 4)\n"
-           "  --H N          number of heads       (default 8)\n"
-           "  --N N          sequence length       (default 1024)\n"
-           "  --d N          head dimension        (default 64)\n"
-           "  --causal       enable causal masking (default off)\n"
-           "  --iters N      timed iterations      (default 50)\n"
-           "  --no-naive     skip the naive baseline (it is slow and\n"
-           "                 memory-hungry at large N)\n"
-           "  --check-only   run correctness tests and exit\n"
-           "\n"
-           "Overriding --N, --d, or --causal adds that shape to the correctness\n"
-           "suite, so a benchmarked shape is never an unverified one.\n", prog);
+           "  --variant all|naive|flash_v1|flash_v2\n"
+           "  --B N --H N --N N --d N [--causal]\n"
+           "  --iters N --warmup N [--suite] [--check-only] [--no-check]\n"
+           "  --csv PATH --label NAME\n"
+           "  --input-dir DIR --output PATH --run-only\n", prog);
 }
 
 int main(int argc, char** argv) {
-    AttnShape s{4, 8, 1024, 64, false};
-    int  iters         = 50;
-    bool include_naive = true;
-    bool check_only    = false;
-
-    bool custom_shape = false;
-
+    AttnShape shape{4, 8, 1024, 64, false};
+    BenchOptions options;
+    bool check_only = false, skip_check = false, suite_mode = false, custom_shape = false, run_only = false;
+    const char* input_dir = nullptr;
+    const char* output_path = nullptr;
     for (int i = 1; i < argc; ++i) {
-        if      (!strcmp(argv[i], "--B")     && i + 1 < argc) s.B = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--H")     && i + 1 < argc) s.H = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--N")     && i + 1 < argc) { s.N = atoi(argv[++i]); custom_shape = true; }
-        else if (!strcmp(argv[i], "--d")     && i + 1 < argc) { s.d = atoi(argv[++i]); custom_shape = true; }
-        else if (!strcmp(argv[i], "--iters") && i + 1 < argc) iters = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--causal"))     { s.causal = true; custom_shape = true; }
-        else if (!strcmp(argv[i], "--no-naive"))   include_naive = false;
+        if (!strcmp(argv[i], "--B") && i + 1 < argc) { shape.B = atoi(argv[++i]); custom_shape = true; }
+        else if (!strcmp(argv[i], "--H") && i + 1 < argc) { shape.H = atoi(argv[++i]); custom_shape = true; }
+        else if (!strcmp(argv[i], "--N") && i + 1 < argc) { shape.N = atoi(argv[++i]); custom_shape = true; }
+        else if (!strcmp(argv[i], "--d") && i + 1 < argc) { shape.d = atoi(argv[++i]); custom_shape = true; }
+        else if (!strcmp(argv[i], "--iters") && i + 1 < argc) options.iters = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) options.warmup_iters = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--variant") && i + 1 < argc) {
+            if (!parse_variant(argv[++i], &options.selected)) { usage(argv[0]); return 1; }
+        }
+        else if (!strcmp(argv[i], "--causal")) { shape.causal = true; custom_shape = true; }
         else if (!strcmp(argv[i], "--check-only")) check_only = true;
+        else if (!strcmp(argv[i], "--no-check")) skip_check = true;
+        else if (!strcmp(argv[i], "--suite")) suite_mode = true;
+        else if (!strcmp(argv[i], "--csv") && i + 1 < argc) options.csv_path = argv[++i];
+        else if (!strcmp(argv[i], "--label") && i + 1 < argc) options.label = argv[++i];
+        else if (!strcmp(argv[i], "--input-dir") && i + 1 < argc) input_dir = argv[++i];
+        else if (!strcmp(argv[i], "--output") && i + 1 < argc) output_path = argv[++i];
+        else if (!strcmp(argv[i], "--run-only")) run_only = true;
         else { usage(argv[0]); return 1; }
     }
-
-    if (s.B < 1 || s.H < 1 || s.N < 1 || s.d < 1 || iters < 1) {
-        fprintf(stderr, "error: --B, --H, --N, --d, and --iters must all be >= 1 "
-                        "(got B=%d H=%d N=%d d=%d iters=%d)\n",
-                s.B, s.H, s.N, s.d, iters);
+    if (shape.B < 1 || shape.H < 1 || shape.N < 1 || shape.d < 1 || options.iters < 1 || options.warmup_iters < 0) {
+        fprintf(stderr, "all dimensions and --iters must be positive; --warmup must be non-negative\n");
         return 1;
     }
-
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
+    if (run_only) {
+        if (!input_dir || !output_path || options.selected == Variant::all) {
+            fprintf(stderr, "--run-only requires --input-dir, --output, and one --variant\n"); return 1;
+        }
+        if (options.selected == Variant::flash_v2 && !flash_v2_supported(shape.d)) {
+            fprintf(stderr, "flash_v2 does not support d=%d\n", shape.d); return 1;
+        }
+        const long long n = shape.qkv_elems();
+        const size_t bytes = (size_t)n * sizeof(float);
+        std::vector<float> q(n), k(n), v(n), output(n);
+        const std::string root(input_dir);
+        if (!read_binary(root + "/Q.bin", q.data(), bytes) || !read_binary(root + "/K.bin", k.data(), bytes) ||
+            !read_binary(root + "/V.bin", v.data(), bytes)) {
+            fprintf(stderr, "could not read Q.bin, K.bin, and V.bin from %s\n", input_dir); return 1;
+        }
+        DeviceBuffers buf;
+        buf.alloc(shape, options.selected == Variant::naive, options.selected == Variant::flash_v1);
+        CUDA_CHECK(cudaMemcpy(buf.Q, q.data(), bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(buf.K, k.data(), bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(buf.V, v.data(), bytes, cudaMemcpyHostToDevice));
+        if (!run_one(options.selected, buf, shape)) { buf.free_all(); return 1; }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(output.data(), buf.O, bytes, cudaMemcpyDeviceToHost));
+        buf.free_all();
+        return write_binary(output_path, output.data(), bytes) ? 0 : 1;
+    }
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
     cudaDeviceProp prop{};
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
-    int mem_clock_khz = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, dev));
-    printf("device: %s  sm_%d%d  %d SMs  %.1f GB  %.0f GB/s peak HBM\n",
-           prop.name, prop.major, prop.minor, prop.multiProcessorCount,
-           prop.totalGlobalMem / 1e9,
-           2.0 * mem_clock_khz * (prop.memoryBusWidth / 8) / 1.0e6);
-
-    size_t smem = 0, smem_limit = 0;
-    flash_v1_shared_mem_ok(s.d, &smem, &smem_limit);
-    printf("flash v1 shared memory: %zu bytes/block (device max %zu)\n\n",
-           smem, smem_limit);
-
-    printf("== correctness ==\n");
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    const RunEnv env = probe_env(prop);
+    printf("device: %s  sm_%d%d  CUDA %s  git %s\n", prop.name, prop.major, prop.minor,
+           env.cuda.c_str(), env.git_commit.c_str());
     bool ok = true;
-    ok &= run_correctness(AttnShape{2, 3, 132,  64, false});
-    ok &= run_correctness(AttnShape{2, 3, 132,  64, true});
-    ok &= run_correctness(AttnShape{1, 2,  17,  32, true});
-    ok &= run_correctness(AttnShape{1, 2,  96, 128, false});
-
-    if (custom_shape) {
-        AttnShape cs{1, 1, s.N, s.d, s.causal};
-        printf("  (requested shape, B and H pinned to 1 -- CPU oracle is O(N^2 d))\n");
-        ok &= run_correctness(cs);
-    }
-    printf("  => %s\n\n", ok ? "ALL PASS" : "FAILURES PRESENT");
-
-    if (!ok) {
-        printf("Correctness failed. Not benchmarking a broken kernel.\n");
-        return 1;
-    }
-    if (check_only) return 0;
-
-    printf("== benchmark ==\n");
-    if (include_naive) {
-        const double gb = (double)s.score_elems() * sizeof(float) / 1e9;
-        if (gb > 1.5) {
-            printf("  (skipping naive: its N x N scratch would need %.1f GB)\n", gb);
-            include_naive = false;
+    if (!skip_check) {
+        ok &= run_correctness({2, 3, 132, 64, false}, options.selected);
+        ok &= run_correctness({2, 3, 132, 64, true}, options.selected);
+        ok &= run_correctness({1, 2, 17, 32, true}, options.selected);
+        ok &= run_correctness({1, 2, 96, 128, false}, options.selected);
+        if (custom_shape && !suite_mode) {
+            ok &= run_correctness({1, 1, shape.N, shape.d, shape.causal}, options.selected);
+            if (shape.B != 1 || shape.H != 1)
+                ok &= run_correctness({shape.B, shape.H, std::min(shape.N, 33), shape.d, shape.causal}, options.selected);
         }
     }
-    run_benchmark(s, iters, include_naive);
-    return 0;
+    if (!ok || check_only) return ok ? 0 : 1;
+    if (suite_mode) {
+        bool bench_ok = true;
+        for (const SuiteEntry& entry : kSuite) {
+            BenchOptions suite_options = options;
+            suite_options.iters = entry.iters; suite_options.warmup_iters = entry.warmup;
+            bench_ok &= run_benchmark(entry.shape, suite_options, env);
+        }
+        return bench_ok ? 0 : 1;
+    }
+    return run_benchmark(shape, options, env) ? 0 : 1;
 }

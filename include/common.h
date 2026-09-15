@@ -30,11 +30,8 @@ struct AttnShape {
     int d;
     bool causal;   // if true, query position i may only attend to keys j <= i
 
-    // Number of floats in one Q/K/V/O tensor.
     long long qkv_elems() const { return (long long)B * H * N * d; }
-    // Number of floats in the per-row softmax statistics (l and m), one scalar per query row.
     long long lm_elems()  const { return (long long)B * H * N; }
-    // Number of floats in a materialized attention matrix (naive path only).
     long long score_elems() const { return (long long)B * H * N * N; }
 
     double flops() const {
@@ -50,7 +47,6 @@ public:
 
     void start() { CUDA_CHECK(cudaEventRecord(start_)); }
 
-    // returns elapsed milliseconds. blocks until the work is done.
     float stop() {
         CUDA_CHECK(cudaEventRecord(stop_));
         CUDA_CHECK(cudaEventSynchronize(stop_));
@@ -68,6 +64,34 @@ inline float median_of(std::vector<float> v) {
     std::sort(v.begin(), v.end());
     size_t n = v.size();
     return (n % 2) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+
+struct TimeStats {
+    float median_ms  = 0.0f;
+    float min_ms     = 0.0f;
+    float p90_ms     = 0.0f;
+    float spread_pct = 0.0f;   // (p90 - min) / median * 100
+};
+
+inline TimeStats summarize(std::vector<float> v) {
+    TimeStats t;
+    if (v.empty()) return t;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    t.median_ms = (n % 2) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+    t.min_ms    = v.front();
+    size_t k = (size_t)(0.9 * (double)n);   // nearest-rank p90
+    if (k >= n) k = n - 1;
+    t.p90_ms = v[k];
+    if (t.median_ms > 0.0f)
+        t.spread_pct = 100.0f * (t.p90_ms - t.min_ms) / t.median_ms;
+    return t;
+}
+
+inline double checksum_of(const float* p, long long n) {
+    double acc = 0.0;
+    for (long long i = 0; i < n; ++i) acc += (double)p[i] * (double)((i % 977) + 1);
+    return acc;
 }
 
 struct MaxError {

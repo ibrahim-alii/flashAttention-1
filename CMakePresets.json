@@ -1,0 +1,66 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Release (Visual Studio 2022, x64)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "86"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "configuration": "Release"
+    },
+    {
+      "name": "check",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": ["check"]
+    },
+    {
+      "name": "bench",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": ["bench"]
+    },
+    {
+      "name": "profile-fa1",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": ["profile-fa1"]
+    },
+    {
+      "name": "profile-fa2",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": ["profile-fa2"]
+    },
+    {
+      "name": "trace-fa1",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": ["trace-fa1"]
+    },
+    {
+      "name": "trace-fa2",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "targets": ["trace-fa2"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

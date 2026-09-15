@@ -38,6 +38,7 @@ __global__ void flash_attention_v1_kernel(const float* __restrict__ Q,
     float* Vj  = Kj + BC * d;          // BC x d
     float* Sij = Vj + BC * d;          // BR x BC   (the tile of scores)
 
+    // outer loop over K/V tiles: each pass folds one tile into the running output
     for (int j = 0; j < Tc; ++j) {
         for (int idx = tid; idx < BC * d; idx += THREADS) {
             const int r = idx / d;              // which row within the tile
@@ -63,12 +64,14 @@ __global__ void flash_attention_v1_kernel(const float* __restrict__ Q,
 
             const int row = i * BR + tid;
 
+            // (online softmax) running max m and running sum l for this query row
             float mi = -INFINITY, li = 0.0f;
             if (row < N) {
                 mi = m[lm_off + row];
                 li = l[lm_off + row];
             }
 
+            // (attention) scores for this tile: S = q . k * scale, plus causal mask
             float m_tilde = -INFINITY;
             for (int y = 0; y < BC; ++y) {
                 const int col = j * BC + y;
@@ -88,6 +91,7 @@ __global__ void flash_attention_v1_kernel(const float* __restrict__ Q,
 
             const bool all_masked = (m_tilde == -INFINITY);
 
+            // (online softmax) tile-local exp, shifted by the tile max only
             float l_tilde = 0.0f;
             if (!all_masked) {
                 for (int y = 0; y < BC; ++y) {
@@ -97,6 +101,8 @@ __global__ void flash_attention_v1_kernel(const float* __restrict__ Q,
                 }
             }
 
+            // (online softmax rescale) alpha rebases the old state onto the new max,
+            // beta rebases this tile's contribution onto the same max
             const float m_new = fmaxf(mi, m_tilde);
 
             const float alpha = (mi == -INFINITY) ? 0.0f : __expf(mi      - m_new);
@@ -112,6 +118,7 @@ __global__ void flash_attention_v1_kernel(const float* __restrict__ Q,
                         for (int y = 0; y < BC; ++y)
                             pv += Sij[tid * BC + y] * Vj[y * d + x];
                     }
+                    // (online softmax merge) un-normalize O by its old l, add P.V, renormalize
                     const float o_old = O[qkv_off + (long long)row * d + x];
                     O[qkv_off + (long long)row * d + x] =
                         (alpha * li * o_old + beta * pv) * inv_l;
@@ -131,9 +138,9 @@ bool flash_v1_shared_mem_ok(int d, size_t* bytes_out, size_t* limit_out) {
     const size_t bytes = (size_t)(BR * d + 2 * BC * d + BR * BC) * sizeof(float);
 
     int dev = 0;
-    cudaGetDevice(&dev);
+    CUDA_CHECK(cudaGetDevice(&dev));
     int limit = 0;
-    cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    CUDA_CHECK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
 
     if (bytes_out) *bytes_out = bytes;
     if (limit_out) *limit_out = (size_t)limit;
@@ -154,6 +161,7 @@ void launch_flash_attention_v1(const float* dQ, const float* dK, const float* dV
         int blocks = (int)std::min((long long)4096, (need + threads - 1) / threads);
         if (blocks < 1) blocks = 1;
         flash_init_kernel<<<blocks, threads>>>(dO, dl, dm, o_elems, lm_elems);
+        CUDA_CHECK(cudaGetLastError());
     }
 
     size_t smem_bytes = 0, smem_limit = 0;
@@ -176,4 +184,5 @@ void launch_flash_attention_v1(const float* dQ, const float* dK, const float* dV
 
     flash_attention_v1_kernel<<<grid, block, smem_bytes>>>(
         dQ, dK, dV, dO, dl, dm, s.N, s.d, Tr, Tc, scale, s.causal ? 1 : 0);
+    CUDA_CHECK(cudaGetLastError());
 }

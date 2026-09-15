@@ -5,6 +5,7 @@
 
 #define SOFTMAX_THREADS 256
 
+// (attention step 1) S = QK^T * scale, materialized in full as an N x N matrix
 __global__ void naive_qk_kernel(const float* __restrict__ Q,
                                 const float* __restrict__ K,
                                 float* __restrict__ S,
@@ -32,6 +33,7 @@ __global__ void naive_qk_kernel(const float* __restrict__ Q,
     S[s_off + (long long)i * N + j] = acc * scale;
 }
 
+// (attention step 2) row-wise softmax, one block per row, done in place
 __global__ void naive_softmax_kernel(float* __restrict__ S, int N) {
     const int bh  = blockIdx.y;
     const int row = blockIdx.x;
@@ -40,6 +42,7 @@ __global__ void naive_softmax_kernel(float* __restrict__ S, int N) {
     __shared__ float sdata[SOFTMAX_THREADS];
     const int tid = threadIdx.x;
 
+    // (softmax pass 1) row max, via block reduction
     float local_max = -FLT_MAX;
     for (int j = tid; j < N; j += SOFTMAX_THREADS)
         local_max = fmaxf(local_max, r[j]);
@@ -52,6 +55,7 @@ __global__ void naive_softmax_kernel(float* __restrict__ S, int N) {
     }
     const float m = sdata[0];
 
+    // (softmax pass 2) exponentiate and sum
     float local_sum = 0.0f;
     for (int j = tid; j < N; j += SOFTMAX_THREADS) {
         float e = __expf(r[j] - m);   // shifted by max => cannot overflow
@@ -67,11 +71,13 @@ __global__ void naive_softmax_kernel(float* __restrict__ S, int N) {
     }
     const float l = sdata[0];
 
+    // (softmax pass 3) normalize
     const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
     for (int j = tid; j < N; j += SOFTMAX_THREADS)
         r[j] *= inv_l;
 }
 
+// (attention step 3) O = P V
 __global__ void naive_pv_kernel(const float* __restrict__ P,
                                 const float* __restrict__ V,
                                 float* __restrict__ O,
@@ -102,17 +108,20 @@ void launch_naive_attention(const float* dQ, const float* dK, const float* dV,
         dim3 grid((s.N + TILE - 1) / TILE, (s.N + TILE - 1) / TILE, BH);
         naive_qk_kernel<<<grid, block>>>(dQ, dK, S_scratch, s.N, s.d, scale,
                                          s.causal ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
     }
 
     {
         dim3 block(SOFTMAX_THREADS);
         dim3 grid(s.N, BH);
         naive_softmax_kernel<<<grid, block>>>(S_scratch, s.N);
+        CUDA_CHECK(cudaGetLastError());
     }
 
     {
         dim3 block(TILE, TILE);
         dim3 grid((s.d + TILE - 1) / TILE, (s.N + TILE - 1) / TILE, BH);
         naive_pv_kernel<<<grid, block>>>(S_scratch, dV, dO, s.N, s.d);
+        CUDA_CHECK(cudaGetLastError());
     }
 }

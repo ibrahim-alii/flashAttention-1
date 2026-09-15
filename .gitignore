@@ -19,8 +19,17 @@ clones/
 *.qdrep
 *.sqlite
 
+# python
+__pycache__/
+
+# benchmark data is re-baselined before committing
+results/bench.csv
+results/*.legacy
+
 # notes
 docs/
+CLAUDE.md
+AGENTS.md
 
 # editor / OS
 .vscode/
