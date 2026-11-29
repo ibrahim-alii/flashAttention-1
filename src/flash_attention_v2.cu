@@ -8,7 +8,6 @@ constexpr int kBr = 8;
 constexpr int kBc = 32;
 constexpr int kWarpsPerBlock = 8;
 constexpr int kThreadsPerBlock = kWarpsPerBlock * 32;
-constexpr int kMaxHeadDim = 128;
 
 __device__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset /= 2)
@@ -16,11 +15,13 @@ __device__ float warp_sum(float value) {
     return value;
 }
 
+// Constant dimensions and unrolled array access let the compiler retain fragments in registers.
+template<int d>
 __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
                                           const float* __restrict__ K,
                                           const float* __restrict__ V,
                                           float* __restrict__ O,
-                                          int N, int d, float scale, int causal) {
+                                          int N, float scale, int causal) {
     const int tid = threadIdx.x;
     const int warp = tid / 32;
     const int lane = tid % 32;
@@ -33,11 +34,12 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
     float* k_tile = smem;
     float* v_tile = k_tile + kBc * d;
 
-    float q_fragment[kMaxHeadDim / 32]{};
-    float o_fragment[kMaxHeadDim / 32]{};
-    const int fragments = d / 32;
+    constexpr int fragments = d / 32;
+    float q_fragment[fragments]{};
+    float o_fragment[fragments]{};
     const bool valid_q = q_row < N;
     if (valid_q) {
+        #pragma unroll
         for (int f = 0; f < fragments; ++f) {
             const int x = f * 32 + lane;
             q_fragment[f] = Q[qkv_off + static_cast<long long>(q_row) * d + x];
@@ -62,9 +64,11 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
 
         float scores[kBc];
         float tile_max = -INFINITY;
+        #pragma unroll
         for (int y = 0; y < kBc; ++y) {
             const int k_row = k_tile_idx * kBc + y;
             float dot = 0.0f;
+            #pragma unroll
             for (int f = 0; f < fragments; ++f)
                 dot += q_fragment[f] * k_tile[y * d + f * 32 + lane];
             dot = warp_sum(dot);
@@ -79,12 +83,14 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
 
         float tile_sum = 0.0f;
         if (tile_max != -INFINITY) {
+            #pragma unroll
             for (int y = 0; y < kBc; ++y) {
                 const float weight = __expf(scores[y] - tile_max);
                 scores[y] = weight;
                 tile_sum += weight;
             }
         } else {
+            #pragma unroll
             for (int y = 0; y < kBc; ++y)
                 scores[y] = 0.0f;
         }
@@ -95,8 +101,10 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
         const float tile_scale = (tile_max == -INFINITY) ? 0.0f
             : __expf(tile_max - merged_max);
 
+        #pragma unroll
         for (int f = 0; f < fragments; ++f) {
             float weighted_v = 0.0f;
+            #pragma unroll
             for (int y = 0; y < kBc; ++y)
                 weighted_v += scores[y] * v_tile[y * d + f * 32 + lane];
             o_fragment[f] = old_scale * o_fragment[f] + tile_scale * weighted_v;
@@ -110,6 +118,7 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
 
     if (valid_q && running_sum > 0.0f) {
         const float inv_sum = 1.0f / running_sum;
+        #pragma unroll
         for (int f = 0; f < fragments; ++f) {
             const int x = f * 32 + lane;
             O[qkv_off + static_cast<long long>(q_row) * d + x] = o_fragment[f] * inv_sum;
@@ -136,7 +145,19 @@ void launch_flash_attention_v2(const float* dQ, const float* dK, const float* dV
     const dim3 block(kThreadsPerBlock);
     const float scale = 1.0f / sqrtf(static_cast<float>(s.d));
 
-    flash_attention_v2_kernel<<<grid, block, smem_bytes>>>(
-        dQ, dK, dV, dO, s.N, s.d, scale, s.causal ? 1 : 0);
+    switch (s.d) {
+        case 32:
+            flash_attention_v2_kernel<32><<<grid, block, smem_bytes>>>(
+                dQ, dK, dV, dO, s.N, scale, s.causal ? 1 : 0);
+            break;
+        case 64:
+            flash_attention_v2_kernel<64><<<grid, block, smem_bytes>>>(
+                dQ, dK, dV, dO, s.N, scale, s.causal ? 1 : 0);
+            break;
+        case 128:
+            flash_attention_v2_kernel<128><<<grid, block, smem_bytes>>>(
+                dQ, dK, dV, dO, s.N, scale, s.causal ? 1 : 0);
+            break;
+    }
     CUDA_CHECK(cudaGetLastError());
 }

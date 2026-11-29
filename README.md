@@ -14,30 +14,34 @@ fa2 supports head dimensions 32, 64, and 128. the kernels support causal masking
 and partial tiles. backward attention, dropout, attention bias, and mixed
 precision are outside the current scope.
 
-## starting results
+## results
 
-rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64, non-causal. median latency:
+rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64, non-causal. each value is the
+median of three run medians, with 30 warmups and 100 timed iterations per run:
 
-| kernel | 900 mhz, median of three runs | normal boost, one run |
+| kernel | 900 mhz | normal boost |
 |---|---:|---:|
-| naive | 14.530 ms | 6.944 ms |
-| fa1 | 71.524 ms | 34.060 ms |
-| fa2 | 11.924 ms | 8.513 ms |
+| naive | 14.525 ms | 6.807 ms |
+| fa1 | 71.524 ms | 33.738 ms |
+| fa2 baseline | 11.951 ms | 8.505 ms |
+| fa2 with register residency | 7.406 ms | 3.582 ms |
 
-the fa2 fixed-clock medians span 0.013%. all four test targets and sanitizer
-tools passed; leak checks reported zero bytes leaked. the naive softmax needed
-a synchronization fix. fa2 is unchanged. clock policy changes the ranking,
-so fixed-clock and boost timings are separate references.
+register residency and compile-time specialization reduce fa2 latency by 38.0%
+at 900 mhz and 57.9% under normal boost against the original fa2 executable.
+baseline and candidate runs alternate order; boost uses automatic clocks and
+is a separate comparison. unchanged naive/fa1 rows come from the candidate runs.
 
-fa2 takes 17.9% less time than naive at 900 mhz, but 22.6% more time in the
-single normal-boost run. it is not consistently faster yet. naive is also a
-scalar implementation, so this is not a comparison with optimized library attention.
+specializing d=32/64/128 and unrolling array accesses eliminates fa2 local-memory
+loads and stores in the captured d=64 case. registers per thread increase from
+56 to 80 and achieved occupancy falls from 65.84% to 49.28%; latency still improves.
+the fixed-clock candidate medians span 0.097%. all four test targets, 54 additional
+boundary cases, and all four sanitizer tools pass; leak checks report zero bytes leaked.
 
-the fa2 baseline already has tiled online softmax, final-only normalization,
-parallel query blocks, and sliced-q warp ownership. it does not use tensor cores,
-and source arrays still generate local-memory traffic. next are register placement,
-less duplicated softmax work, and tile/layout tuning. tensor cores require a
-separate precision baseline. the design follows section 3 of the
+the original fa2 baseline already has tiled online softmax, final-only
+normalization, parallel query blocks, and sliced-q warp ownership. next are
+less duplicated softmax work and tile/layout tuning. tensor cores require a
+separate precision baseline. these are scalar kernels, not optimized library
+baselines. the design follows section 3 of the
 [fa2 paper](https://tridao.me/publications/flash2/flash2.pdf); proposed changes
 still need measured results.
 
