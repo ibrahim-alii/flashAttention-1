@@ -22,14 +22,15 @@ clones/
 # python
 __pycache__/
 
-# benchmark data is re-baselined before committing
-results/bench.csv
-results/*.legacy
+# local measurements and verification artifacts
+results/
 
 # notes
 docs/
 CLAUDE.md
 AGENTS.md
+BASELINE.md
+OPTIMIZATION_RESULTS.md
 
 # editor / OS
 .vscode/

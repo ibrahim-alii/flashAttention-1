@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+subject=$(head -n 1 "$1" | tr -d '\r')
+if [ "${#subject}" -gt 72 ] ||
+   ! printf '%s\n' "$subject" | grep -Eq '^(feat|fix|refactor|perf|docs|test|chore|build|ci|style|revert)(\([a-z0-9_./-]+\))?!?: [^[:space:]].*$' ||
+   printf '%s\n' "$subject" | LC_ALL=C grep -q '[A-Z]' ||
+   [ "${subject%.}" != "$subject" ]; then
+    printf '%s\n' 'use a lower-case conventional subject, <=72 characters, without a final period' 'example: fix: prevent naive softmax races' >&2
+    exit 1
+fi

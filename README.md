@@ -1,87 +1,119 @@
-# FlashAttention CUDA
+# flashattention cuda
 
-An educational CUDA C++17 project that implements exact scaled dot-product
-attention from scratch. It is a forward-only, FP32 experiment for understanding
-the algorithmic and hardware changes from naive attention through
-FlashAttention-2 (FA2).
+forward-only fp32 attention in cuda c++17. the project contains scalar
+implementations of naive attention, flashattention-1, and flashattention-2.
 
-## Project Layout
+## kernels
 
-- `src/naive_attention.cu` - materializes the full score/probability matrix.
-- `src/flash_attention_v1.cu` - tiled FlashAttention-1 (FA1) forward kernel.
-- `src/main.cu` - CPU-reference checks, CLI, timing, and CSV recording.
-- `include/` - common types, CUDA helpers, declarations, and the CPU oracle.
-- `scripts/` - reproducible benchmark and result-comparison tools.
+- `src/naive_attention.cu`: materialized scores, softmax, and the output product.
+- `src/flash_attention_v1.cu`: tiled attention with online softmax.
+- `src/flash_attention_v2.cu`: query-parallel attention with sliced-q warps.
+- `src/main.cu`: correctness checks, timing, and csv output.
 
-## Roadmap
+fa2 supports head dimensions 32, 64, and 128. the kernels support causal masking
+and partial tiles. backward attention, dropout, attention bias, and mixed
+precision are outside the current scope.
 
-### 1. Naive Attention
+## starting results
 
-The baseline computes `S = QK^T / sqrt(d)`, materializes `S` in global memory,
-applies stable row-wise softmax, then computes `O = PV`. It establishes both
-the correct result and the quadratic-memory cost that FlashAttention removes.
+rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64, non-causal. median latency:
 
-### 2. FlashAttention-1
+| kernel | 900 mhz, median of three runs | normal boost, one run |
+|---|---:|---:|
+| naive | 14.530 ms | 6.944 ms |
+| fa1 | 71.524 ms | 34.060 ms |
+| fa2 | 11.924 ms | 8.513 ms |
 
-FA1 tiles Q, K, and V into shared memory and uses online softmax, so the full
-`N x N` score matrix is never stored. The current implementation supports
-causal masking, including masked diagonal tiles and skipping tiles entirely in
-the future. It is intentionally simple: FP32 scalar math, one warp per block,
-and no Tensor Cores or async copies.
+the fa2 fixed-clock medians span 0.013%. all four test targets and sanitizer
+tools passed; leak checks reported zero bytes leaked. the naive softmax needed
+a synchronization fix. fa2 is unchanged. clock policy changes the ranking,
+so fixed-clock and boost timings are separate references.
 
-### 3. FlashAttention-2
+## build and test
 
-The FA2 baseline follows FA2's forward-pass work partitioning:
-
-1. Assign one query tile to each block and retain its output plus online-softmax
-   state in registers while it loops over K/V tiles.
-2. Parallelize the grid over batch, head, and query-tile index to expose
-   sequence-length parallelism.
-3. Assign independent query-row groups to warps (sliced-Q), minimizing
-   cross-warp communication and shared-memory traffic.
-4. Reduce non-matmul work while retaining correct elementwise causal masking.
-
-### 4. Verify, Measure, Optimize
-
-Every new kernel must first match the double-precision CPU reference on causal,
-non-causal, ragged-tile, and short-sequence inputs. Then run the fixed benchmark
-suite and profile the measured bottleneck. Planned FA2 optimizations include
-causal tile pruning (skip fully future K/V tiles, then mask only the boundary
-tile elementwise), shared-memory layout/tile tuning, MMA/Tensor Cores, and
-asynchronous-copy pipelining - one measured change at a time.
-
-Report performance by variant: `naive`, `FA1`, `FA2 baseline`, and `FA2 + one
-optimization`. Compare only matching GPU, dtype, shapes, warmups, iteration
-counts; re-baseline labels whenever the fixed suite changes.
-
-## Build and Run
-
-Use Visual Studio 2022 Build Tools, the Windows SDK, the CUDA Toolkit, and an
-NVIDIA GPU. Run these commands from a Visual Studio x64 Native Tools prompt or
-Developer PowerShell so the Windows SDK headers are available. The default
-preset targets sm_86; change `CMAKE_CUDA_ARCHITECTURES` for another GPU.
+use visual studio 2022 build tools, the windows sdk, the cuda toolkit, and an
+nvidia gpu. run from developer powershell. tests require cuda-enabled pytorch
+and numpy. the default target is sm_86; adjust `CMAKE_CUDA_ARCHITECTURES` for
+another gpu.
 
 ```powershell
 cmake --preset default
 cmake --build --preset default
 ctest --preset default
-powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 fa1-baseline
-python scripts/compare.py fa1-baseline fa2-baseline
-python scripts/verify_pytorch.py
 ```
 
-## Optimization History
+tests compare outputs with a double-precision cpu reference and pytorch math
+sdpa. when compute sanitizer is installed, ctest also checks the naive softmax
+for shared-memory races.
 
-[`OPTIMIZATION_RESULTS.md`](OPTIMIZATION_RESULTS.md) is the readable record of
-each measured change; `results/bench.csv` is the raw benchmark data. After an
-optimization, first run the locked fixed suite, then append its result and your
-performance explanation:
+## benchmark
+
+the headline case is fp32, b=4, h=8, n=512, d=64, non-causal, with 30 warmups
+and 100 timed iterations. the full suite includes other lengths, causal
+attention, and d=128 as regression checks.
+
+run the suite from administrator developer powershell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 fa2-my-change
-python scripts/record_optimization.py --label fa2-my-change --baseline fa2-baseline `
-  --summary "What changed" --why "Why it improved or regressed"
+powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 my-run
+python scripts/compare.py old-run my-run
 ```
 
-Current scope excludes backward pass, dropout, attention bias, GQA/MQA, and
-mixed-precision Tensor Core execution.
+the script builds, requires tests to pass, requests a 900 mhz sm clock, and
+records clock telemetry. use `-ClockMHz` for a different target and establish
+a new reference afterward. automatic clocks are restored when the run exits.
+comparisons reject mismatched environments, incomplete suites, duplicate
+cases, and clock samples outside the accepted range.
+
+each run saves csv data, test output, environment details, and source/binary
+hashes under `results/<label>/`. timings use cuda events and exclude allocation
+and host/device copies. median, minimum, p90, and effective gflop/s are recorded.
+
+## profile
+
+the fa2 preset captures one n=512, d=64 launch after 30 warmups. use the same
+clock policy when comparing profiles:
+
+```powershell
+nvidia-smi --lock-gpu-clocks=900,900
+if ($LASTEXITCODE -ne 0) { throw "clock lock failed" }
+try { cmake --build --preset profile-fa2 }
+finally { nvidia-smi --reset-gpu-clocks }
+ncu-ui flash_v2_report.ncu-rep
+```
+
+archive an existing report before another capture. use benchmark timings for
+latency comparisons and nsight counters to inspect the work performed.
+
+## record a change
+
+keep entries short, use a descriptive heading, and include a chart or screenshot:
+
+```powershell
+python scripts/record_optimization.py --label my-run --baseline old-run `
+  --summary "remove runtime array indexing" --why "measured result and decision" `
+  --picture results/my-run/nsight-memory.png
+```
+
+the results log, experiment notes, and raw artifacts stay local and are ignored
+by git. repeat measurements before accepting a change; validate retained changes
+under normal boost before making final performance claims.
+
+## commits
+
+use caveman-style conventional commits: lower case, imperative, and intent only.
+aim for 50 characters; the limit is 72. omit the final period. add a body when
+needed for the reason, breaking changes, security fixes, migrations, or reverts.
+
+```text
+fix: prevent naive softmax races
+```
+
+enable the repo hooks:
+
+```powershell
+git config --local core.hooksPath .githooks
+```
+
+the hooks check staged whitespace and commit subjects. run gpu checks explicitly
+before committing; the hooks do not launch benchmarks.
