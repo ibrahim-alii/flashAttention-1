@@ -54,6 +54,7 @@ __global__ void naive_softmax_kernel(float* __restrict__ S, int N) {
         __syncthreads();
     }
     const float m = sdata[0];
+    __syncthreads(); // all warps must read the maximum before the scratch space is reused.
 
     // (softmax pass 2) exponentiate and sum
     float local_sum = 0.0f;

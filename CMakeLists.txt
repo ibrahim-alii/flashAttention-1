@@ -99,3 +99,12 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_pytorch.py
                    --binary $<TARGET_FILE:flashattn>)
 endif()
+
+find_program(COMPUTE_SANITIZER_EXECUTABLE compute-sanitizer
+             HINTS "${CUDAToolkit_BIN_DIR}/../compute-sanitizer")
+if(COMPUTE_SANITIZER_EXECUTABLE)
+  add_test(NAME naive_softmax_racecheck
+           COMMAND ${COMPUTE_SANITIZER_EXECUTABLE} --tool racecheck --error-exitcode 99
+                   --target-processes application-only $<TARGET_FILE:flashattn>
+                   --check-only --variant naive --B 1 --H 1 --N 1024 --d 128)
+endif()
