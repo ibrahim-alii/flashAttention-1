@@ -81,11 +81,16 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
             tile_max = fmaxf(tile_max, score);
         }
 
+        const float merged_max = fmaxf(running_max, tile_max);
+        const float old_scale = (running_max == -INFINITY) ? 0.0f
+            : __expf(running_max - merged_max);
+
         float tile_sum = 0.0f;
+        // Fully masked tiles keep zero weights even when the running maximum is finite.
         if (tile_max != -INFINITY) {
             #pragma unroll
             for (int y = 0; y < kBc; ++y) {
-                const float weight = __expf(scores[y] - tile_max);
+                const float weight = __expf(scores[y] - merged_max);
                 scores[y] = weight;
                 tile_sum += weight;
             }
@@ -95,21 +100,15 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
                 scores[y] = 0.0f;
         }
 
-        const float merged_max = fmaxf(running_max, tile_max);
-        const float old_scale = (running_max == -INFINITY) ? 0.0f
-            : __expf(running_max - merged_max);
-        const float tile_scale = (tile_max == -INFINITY) ? 0.0f
-            : __expf(tile_max - merged_max);
-
         #pragma unroll
         for (int f = 0; f < fragments; ++f) {
             float weighted_v = 0.0f;
             #pragma unroll
             for (int y = 0; y < kBc; ++y)
                 weighted_v += scores[y] * v_tile[y * d + f * 32 + lane];
-            o_fragment[f] = old_scale * o_fragment[f] + tile_scale * weighted_v;
+            o_fragment[f] = old_scale * o_fragment[f] + weighted_v;
         }
-        running_sum = old_scale * running_sum + tile_scale * tile_sum;
+        running_sum = old_scale * running_sum + tile_sum;
         running_max = merged_max;
 
         // All warps must finish consuming shared K/V before the next tile overwrites it.

@@ -19,35 +19,44 @@ precision are outside the current scope.
 rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64, non-causal. each value is the
 median of three run medians, with 30 warmups and 100 timed iterations per run:
 
-| kernel | 900 mhz | normal boost |
-|---|---:|---:|
-| naive | 14.525 ms | 6.807 ms |
-| fa1 | 71.524 ms | 33.738 ms |
-| fa2 baseline | 11.951 ms | 8.505 ms |
-| fa2 with register residency | 7.406 ms | 3.582 ms |
+| implementation | 900 mhz, ms | 900 mhz, gflop/s | boost, ms | boost, gflop/s |
+|---|---:|---:|---:|---:|
+| naive | 14.525 | 147.84 | 6.807 | 315.50 |
+| fa1 | 71.524 | 30.02 | 33.738 | 63.65 |
+| original fa2 | 11.951 | 179.69 | 8.505 | 252.49 |
+| fa2 with register residency | 7.406 | 289.96 | 3.582 | 599.56 |
+| fa2 with online-softmax update | 7.365 | 291.60 | 3.542 | 606.29 |
 
-register residency and compile-time specialization reduce fa2 latency by 38.0%
-at 900 mhz and 57.9% under normal boost against the original fa2 executable.
-baseline and candidate runs alternate order; boost uses automatic clocks and
-is a separate comparison. unchanged naive/fa1 rows come from the candidate runs.
+baseline and candidate runs alternate order. boost uses automatic clocks and is
+a separate comparison. each optimization's gain uses fresh paired controls from
+the previous accepted version. effective gflop/s counts the two matrix products and
+divides by total kernel time, including softmax and reductions. these are scalar
+implementations, not optimized library baselines.
 
-effective throughput rises from 179.69 to 289.96 gflop/s at 900 mhz, and from
-252.49 to 599.56 gflop/s under normal boost. this counts the two matrix products
-and divides by total kernel time, including softmax and reductions.
+## optimizations
 
-specializing d=32/64/128 and unrolling array accesses eliminates fa2 local-memory
-loads and stores in the captured d=64 case. registers per thread increase from
-56 to 80 and achieved occupancy falls from 65.84% to 49.28%; latency still improves.
-the fixed-clock candidate medians span 0.097%. all four test targets, 54 additional
-boundary cases, and all four sanitizer tools pass; leak checks report zero bytes leaked.
+| change | what it does | result |
+|---|---|---|
+| register residency and compile-time specialization | specialize d=32/64/128 and unroll array access to remove local-memory traffic | accepted; 38.0% less time at 900 mhz, 57.9% under boost versus original fa2 |
+| online-softmax update | use the updated running maximum directly, removing a separate tile rescale while preserving masked-tile handling | accepted; 0.51% less time at 900 mhz, 1.12% under boost versus register residency |
+| 2d register tiling | reuse key/value loads across query rows | next |
+
+register residency removes local loads/stores in the captured d=64 case.
+registers per thread rise from 56 to 80 and achieved occupancy falls from 65.84%
+to 49.28%; latency still improves. the fixed-clock medians span 0.097%. all four
+test targets, 54 boundary cases, and four sanitizer tools pass; leak checks report
+zero bytes leaked.
+
+the softmax update is a small gain. its paired fixed-clock baseline is 7.403 ms;
+the updated version is 7.365 ms. d=64 regression cases improve, while the d=128
+row is 0.2% slower in the full suite. it passes all four test targets, including
+51 pytorch comparisons, plus 54 boundary cases and all four sanitizer tools.
+a lane-sharing softmax trial was slower and was not retained.
 
 the original fa2 baseline already has tiled online softmax, final-only
-normalization, parallel query blocks, and sliced-q warp ownership. next are
-less duplicated softmax work and tile/layout tuning. tensor cores require a
-separate precision baseline. these are scalar kernels, not optimized library
-baselines. the design follows section 3 of the
-[fa2 paper](https://tridao.me/publications/flash2/flash2.pdf); proposed changes
-still need measured results.
+normalization, parallel query blocks, and sliced-q warp ownership. the design
+follows section 3 of the [fa2 paper](https://tridao.me/publications/flash2/flash2.pdf).
+tensor-core acceleration requires a separate precision baseline.
 
 ## build and test
 

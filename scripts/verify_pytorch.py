@@ -85,12 +85,19 @@ def run_case(
     atol: float,
     rtol: float,
     case_index: int,
+    max_shift: bool = False,
 ) -> bool:
     b, h, n, d = shape
     torch.manual_seed(20260914 + case_index)
     q = torch.randn(shape, dtype=torch.float32)
     k = torch.randn(shape, dtype=torch.float32)
     v = torch.randn(shape, dtype=torch.float32)
+    if max_shift:
+        # A late tile changes the running maximum; causal rows also encounter fully masked tiles.
+        q.fill_(1.0)
+        k[..., :32, :].fill_(-16.0)
+        k[..., 32:64, :].zero_()
+        k[..., 64:, :].fill_(16.0)
     reference = pytorch_reference(q, k, v, causal)
 
     with tempfile.TemporaryDirectory(prefix="flashattn-pytorch-") as temporary:
@@ -114,7 +121,7 @@ def run_case(
     max_rel = (absolute / reference.abs().clamp_min(1e-8)).max().item()
     passed = torch.allclose(output, reference, atol=atol, rtol=rtol)
     print(
-        f"{variant:9s} B={b} H={h} N={n} d={d} causal={causal} "
+        f"{variant:9s} B={b} H={h} N={n} d={d} causal={causal} max_shift={max_shift} "
         f"max_abs={max_abs:.3e} max_rel={max_rel:.3e} "
         f"{'PASS' if passed else 'FAIL'}"
     )
@@ -140,6 +147,12 @@ def main() -> int:
                 args.binary, variant, (b, h, n, d), causal,
                 args.atol, args.rtol, case_index,
             )
+        for d in (32, 64, 128):
+            for causal in (False, True):
+                succeeded &= run_case(
+                    args.binary, variant, (1, 2, 65, d), causal,
+                    args.atol, args.rtol, len(CASES) + d + int(causal), max_shift=True,
+                )
     return 0 if succeeded else 1
 
 
