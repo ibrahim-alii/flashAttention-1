@@ -31,6 +31,10 @@ at 900 mhz and 57.9% under normal boost against the original fa2 executable.
 baseline and candidate runs alternate order; boost uses automatic clocks and
 is a separate comparison. unchanged naive/fa1 rows come from the candidate runs.
 
+effective throughput rises from 179.69 to 289.96 gflop/s at 900 mhz, and from
+252.49 to 599.56 gflop/s under normal boost. this counts the two matrix products
+and divides by total kernel time, including softmax and reductions.
+
 specializing d=32/64/128 and unrolling array accesses eliminates fa2 local-memory
 loads and stores in the captured d=64 case. registers per thread increase from
 56 to 80 and achieved occupancy falls from 65.84% to 49.28%; latency still improves.
