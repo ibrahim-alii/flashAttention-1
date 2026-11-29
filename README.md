@@ -96,36 +96,3 @@ ncu-ui flash_v2_report.ncu-rep
 
 archive an existing report before another capture. use benchmark timings for
 latency comparisons and nsight counters to inspect the work performed.
-
-## record a change
-
-keep entries short, use a descriptive heading, and include a chart or screenshot:
-
-```powershell
-python scripts/record_optimization.py --label my-run --baseline old-run `
-  --summary "remove runtime array indexing" --why "measured result and decision" `
-  --picture results/my-run/nsight-memory.png
-```
-
-the results log, experiment notes, and raw artifacts stay local and are ignored
-by git. repeat measurements before accepting a change; validate retained changes
-under normal boost before making final performance claims.
-
-## commits
-
-use caveman-style conventional commits: lower case, imperative, and intent only.
-aim for 50 characters; the limit is 72. omit the final period. add a body when
-needed for the reason, breaking changes, security fixes, migrations, or reverts.
-
-```text
-fix: prevent naive softmax races
-```
-
-enable the repo hooks:
-
-```powershell
-git config --local core.hooksPath .githooks
-```
-
-the hooks check staged whitespace and commit subjects. run gpu checks explicitly
-before committing; the hooks do not launch benchmarks.
