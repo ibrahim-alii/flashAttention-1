@@ -4,9 +4,10 @@
 
 namespace {
 
-constexpr int kBr = 8;
 constexpr int kBc = 32;
+constexpr int kRowsPerWarp = 2;
 constexpr int kWarpsPerBlock = 8;
+constexpr int kBr = kRowsPerWarp * kWarpsPerBlock;
 constexpr int kThreadsPerBlock = kWarpsPerBlock * 32;
 
 __device__ float warp_sum(float value) {
@@ -26,7 +27,7 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
     const int warp = tid / 32;
     const int lane = tid % 32;
     const int q_tile = blockIdx.z;
-    const int q_row = q_tile * kBr + warp;
+    const int q_first = q_tile * kBr + warp * kRowsPerWarp;
     const int bh = blockIdx.x * gridDim.y + blockIdx.y;
     const long long qkv_off = static_cast<long long>(bh) * N * d;
 
@@ -35,23 +36,27 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
     float* v_tile = k_tile + kBc * d;
 
     constexpr int fragments = d / 32;
-    float q_fragment[fragments]{};
-    float o_fragment[fragments]{};
-    const bool valid_q = q_row < N;
-    if (valid_q) {
-        #pragma unroll
-        for (int f = 0; f < fragments; ++f) {
-            const int x = f * 32 + lane;
-            q_fragment[f] = Q[qkv_off + static_cast<long long>(q_row) * d + x];
+    float q_fragment[kRowsPerWarp][fragments]{};
+    float o_fragment[kRowsPerWarp][fragments]{};
+    float running_max[kRowsPerWarp];
+    float running_sum[kRowsPerWarp]{};
+    #pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int q_row = q_first + r;
+        running_max[r] = -INFINITY;
+        if (q_row < N) {
+            #pragma unroll
+            for (int f = 0; f < fragments; ++f) {
+                const int x = f * 32 + lane;
+                q_fragment[r][f] = Q[qkv_off + static_cast<long long>(q_row) * d + x];
+            }
         }
     }
 
-    float running_max = -INFINITY;
-    float running_sum = 0.0f;
     const int k_tiles = (N + kBc - 1) / kBc;
 
     for (int k_tile_idx = 0; k_tile_idx < k_tiles; ++k_tile_idx) {
-        // Cooperatively stage one K/V tile for all eight independent query warps.
+        // Cooperatively stage one K/V tile for the block's query rows.
         for (int idx = tid; idx < kBc * d; idx += kThreadsPerBlock) {
             const int tile_row = idx / d;
             const int x = idx - tile_row * d;
@@ -62,65 +67,94 @@ __global__ void flash_attention_v2_kernel(const float* __restrict__ Q,
         }
         __syncthreads();
 
-        float scores[kBc];
-        float tile_max = -INFINITY;
+        float scores[kRowsPerWarp][kBc];
+        float tile_max[kRowsPerWarp];
+        #pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r)
+            tile_max[r] = -INFINITY;
         #pragma unroll
         for (int y = 0; y < kBc; ++y) {
             const int k_row = k_tile_idx * kBc + y;
-            float dot = 0.0f;
+            float dot[kRowsPerWarp]{};
+            #pragma unroll
+            for (int f = 0; f < fragments; ++f) {
+                // Reuse this key value across the warp's query rows.
+                const float key = k_tile[y * d + f * 32 + lane];
+                #pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r)
+                    dot[r] += q_fragment[r][f] * key;
+            }
+            #pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                const int q_row = q_first + r;
+                float score = warp_sum(dot[r]);
+                score = __shfl_sync(0xffffffff, score, 0);
+
+                // Tile pruning remains separate from register tiling.
+                score = (q_row >= N || k_row >= N || (causal && k_row > q_row))
+                    ? -INFINITY : score * scale;
+                scores[r][y] = score;
+                tile_max[r] = fmaxf(tile_max[r], score);
+            }
+        }
+
+        float old_scale[kRowsPerWarp];
+        #pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const float merged_max = fmaxf(running_max[r], tile_max[r]);
+            old_scale[r] = (running_max[r] == -INFINITY) ? 0.0f
+                : __expf(running_max[r] - merged_max);
+            float tile_sum = 0.0f;
+            // Fully masked rows keep zero weights even when their running maximum is finite.
+            if (tile_max[r] != -INFINITY) {
+                #pragma unroll
+                for (int y = 0; y < kBc; ++y) {
+                    const float weight = __expf(scores[r][y] - merged_max);
+                    scores[r][y] = weight;
+                    tile_sum += weight;
+                }
+            } else {
+                #pragma unroll
+                for (int y = 0; y < kBc; ++y)
+                    scores[r][y] = 0.0f;
+            }
+            running_sum[r] = old_scale[r] * running_sum[r] + tile_sum;
+            running_max[r] = merged_max;
+        }
+
+        float weighted_v[kRowsPerWarp][fragments]{};
+        #pragma unroll
+        for (int y = 0; y < kBc; ++y) {
+            #pragma unroll
+            for (int f = 0; f < fragments; ++f) {
+                // Reuse this value across all output rows owned by the warp.
+                const float value = v_tile[y * d + f * 32 + lane];
+                #pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r)
+                    weighted_v[r][f] += scores[r][y] * value;
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
             #pragma unroll
             for (int f = 0; f < fragments; ++f)
-                dot += q_fragment[f] * k_tile[y * d + f * 32 + lane];
-            dot = warp_sum(dot);
-            dot = __shfl_sync(0xffffffff, dot, 0);
-
-            // The baseline masks every tile elementwise; tile pruning is an optimization.
-            const float score = (!valid_q || k_row >= N || (causal && k_row > q_row))
-                ? -INFINITY : dot * scale;
-            scores[y] = score;
-            tile_max = fmaxf(tile_max, score);
+                o_fragment[r][f] = old_scale[r] * o_fragment[r][f] + weighted_v[r][f];
         }
-
-        const float merged_max = fmaxf(running_max, tile_max);
-        const float old_scale = (running_max == -INFINITY) ? 0.0f
-            : __expf(running_max - merged_max);
-
-        float tile_sum = 0.0f;
-        // Fully masked tiles keep zero weights even when the running maximum is finite.
-        if (tile_max != -INFINITY) {
-            #pragma unroll
-            for (int y = 0; y < kBc; ++y) {
-                const float weight = __expf(scores[y] - merged_max);
-                scores[y] = weight;
-                tile_sum += weight;
-            }
-        } else {
-            #pragma unroll
-            for (int y = 0; y < kBc; ++y)
-                scores[y] = 0.0f;
-        }
-
-        #pragma unroll
-        for (int f = 0; f < fragments; ++f) {
-            float weighted_v = 0.0f;
-            #pragma unroll
-            for (int y = 0; y < kBc; ++y)
-                weighted_v += scores[y] * v_tile[y * d + f * 32 + lane];
-            o_fragment[f] = old_scale * o_fragment[f] + weighted_v;
-        }
-        running_sum = old_scale * running_sum + tile_sum;
-        running_max = merged_max;
 
         // All warps must finish consuming shared K/V before the next tile overwrites it.
         __syncthreads();
     }
 
-    if (valid_q && running_sum > 0.0f) {
-        const float inv_sum = 1.0f / running_sum;
-        #pragma unroll
-        for (int f = 0; f < fragments; ++f) {
-            const int x = f * 32 + lane;
-            O[qkv_off + static_cast<long long>(q_row) * d + x] = o_fragment[f] * inv_sum;
+    #pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int q_row = q_first + r;
+        if (q_row < N && running_sum[r] > 0.0f) {
+            const float inv_sum = 1.0f / running_sum[r];
+            #pragma unroll
+            for (int f = 0; f < fragments; ++f) {
+                const int x = f * 32 + lane;
+                O[qkv_off + static_cast<long long>(q_row) * d + x] = o_fragment[r][f] * inv_sum;
+            }
         }
     }
 }

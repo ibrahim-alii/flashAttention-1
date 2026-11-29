@@ -26,6 +26,7 @@ median of three run medians, with 30 warmups and 100 timed iterations per run:
 | original fa2 | 11.951 | 179.69 | 8.505 | 252.49 |
 | fa2 with register residency | 7.406 | 289.96 | 3.582 | 599.56 |
 | fa2 with online-softmax update | 7.365 | 291.60 | 3.542 | 606.29 |
+| fa2 with register tiling | 6.191 | 346.87 | 2.977 | 721.47 |
 
 baseline and candidate runs alternate order. boost uses automatic clocks and is
 a separate comparison. each optimization's gain uses fresh paired controls from
@@ -39,7 +40,7 @@ implementations, not optimized library baselines.
 |---|---|---|
 | register residency and compile-time specialization | specialize d=32/64/128 and unroll array access to remove local-memory traffic | accepted; 38.0% less time at 900 mhz, 57.9% under boost versus original fa2 |
 | online-softmax update | use the updated running maximum directly, removing a separate tile rescale while preserving masked-tile handling | accepted; 0.51% less time at 900 mhz, 1.12% under boost versus register residency |
-| 2d register tiling | reuse key/value loads across query rows | next |
+| 2d register tiling | reuse key/value loads across two query rows per warp | accepted; 15.85% less time at 900 mhz, 16.52% under boost versus the softmax update |
 
 register residency removes local loads/stores in the captured d=64 case.
 registers per thread rise from 56 to 80 and achieved occupancy falls from 65.84%
@@ -52,6 +53,11 @@ the updated version is 7.365 ms. d=64 regression cases improve, while the d=128
 row is 0.2% slower in the full suite. it passes all four test targets, including
 51 pytorch comparisons, plus 54 boundary cases and all four sanitizer tools.
 a lane-sharing softmax trial was slower and was not retained.
+
+register tiling uses two query rows per warp and eight warps per block. measured
+shared-load instructions halve from 33.55 million to 16.78 million. registers per
+thread rise from 79 to 128 and occupancy falls from 49.29% to 32.96%; all six
+regression timings improve. correctness, boundary, sanitizer, and leak checks pass.
 
 the original fa2 baseline already has tiled online softmax, final-only
 normalization, parallel query blocks, and sliced-q warp ownership. the design
