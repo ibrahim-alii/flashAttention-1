@@ -80,8 +80,7 @@ inline TimeStats summarize(std::vector<float> v) {
     const size_t n = v.size();
     t.median_ms = (n % 2) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
     t.min_ms    = v.front();
-    size_t k = (size_t)(0.9 * (double)n);   // nearest-rank p90
-    if (k >= n) k = n - 1;
+    const size_t k = (9 * n + 9) / 10 - 1;   // nearest-rank p90, converted to a zero-based index
     t.p90_ms = v[k];
     if (t.median_ms > 0.0f)
         t.spread_pct = 100.0f * (t.p90_ms - t.min_ms) / t.median_ms;

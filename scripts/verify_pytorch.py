@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from compare import SUITE
+
 import torch
 import torch.nn.functional as functional
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -21,7 +23,7 @@ CASES = (
     (1, 2, 65, 64, False),
     (1, 2, 65, 64, True),
     (2, 3, 33, 128, True),
-)
+) + tuple(case[:5] for case in SUITE)
 VARIANTS = ("naive", "flash_v1", "flash_v2")
 
 
@@ -66,9 +68,13 @@ def pytorch_reference(
 ) -> torch.Tensor:
     # Force the unfused math implementation so this is an independent oracle.
     with sdpa_kernel(SDPBackend.MATH):
-        return functional.scaled_dot_product_attention(
-            q.cuda(), k.cuda(), v.cuda(), dropout_p=0.0, is_causal=causal
-        ).cpu()
+        # Validate full benchmark shapes one batch at a time to fit the 6 GiB GPU.
+        return torch.cat([
+            functional.scaled_dot_product_attention(
+                qb.cuda(), kb.cuda(), vb.cuda(), dropout_p=0.0, is_causal=causal
+            ).cpu()
+            for qb, kb, vb in zip(q.split(1), k.split(1), v.split(1))
+        ])
 
 
 def run_case(
@@ -123,6 +129,8 @@ def main() -> int:
     if not torch.cuda.is_available():
         print("error: PyTorch CUDA is required for this validator", file=sys.stderr)
         return 2
+
+    torch.backends.cuda.matmul.allow_tf32 = False
 
     variants = VARIANTS if args.variant == "all" else (args.variant,)
     succeeded = True

@@ -369,6 +369,12 @@ int main(int argc, char** argv) {
            env.cuda.c_str(), env.git_commit.c_str());
     bool ok = true;
     if (!skip_check) {
+        const TimeStats stats = summarize({10, 1, 9, 2, 8, 3, 7, 4, 6, 5});
+        if (stats.min_ms != 1.0f || stats.median_ms != 5.5f || stats.p90_ms != 9.0f ||
+            summarize({3}).p90_ms != 3.0f) {
+            fprintf(stderr, "timing statistics self-check failed\n");
+            return 1;
+        }
         ok &= run_correctness({2, 3, 132, 64, false}, options.selected);
         ok &= run_correctness({2, 3, 132, 64, true}, options.selected);
         ok &= run_correctness({1, 2, 17, 32, true}, options.selected);

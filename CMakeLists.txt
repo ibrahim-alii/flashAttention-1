@@ -25,7 +25,7 @@ target_include_directories(flashattn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
 find_package(CUDAToolkit REQUIRED)
 target_link_libraries(flashattn PRIVATE CUDA::cudart)
 
-find_package(Python3 COMPONENTS Interpreter QUIET)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 add_custom_target(check
   COMMAND flashattn --check-only
@@ -53,18 +53,27 @@ add_custom_target(bench-locked
   USES_TERMINAL VERBATIM
 )
 
+set(PROFILE_SECTIONS
+  --section LaunchStats --section Occupancy --section SpeedOfLight
+  --section MemoryWorkloadAnalysis --section MemoryWorkloadAnalysis_Tables
+  --section SchedulerStats --section WarpStateStats --section SourceCounters
+  --section InstructionStats --section ComputeWorkloadAnalysis
+)
+
 add_custom_target(profile-fa1
-  COMMAND ncu --set full -f -k flash_attention_v1_kernel
+  COMMAND ncu ${PROFILE_SECTIONS} --clock-control none --cache-control all --import-source on
+              --launch-skip 20 --launch-count 1 -k flash_attention_v1_kernel
               -o flash_v1_report
-              $<TARGET_FILE:flashattn> --no-check --variant flash_v1 --N 1024 --iters 1
+              $<TARGET_FILE:flashattn> --no-check --variant flash_v1 --B 4 --H 8 --N 1024 --d 64 --warmup 20 --iters 1
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   USES_TERMINAL VERBATIM
 )
 
 add_custom_target(profile-fa2
-  COMMAND ncu --set full -f -k flash_attention_v2_kernel
+  COMMAND ncu ${PROFILE_SECTIONS} --clock-control none --cache-control all --import-source on
+              --launch-skip 30 --launch-count 1 -k flash_attention_v2_kernel
               -o flash_v2_report
-              $<TARGET_FILE:flashattn> --no-check --variant flash_v2 --N 1024 --iters 1
+              $<TARGET_FILE:flashattn> --no-check --variant flash_v2 --B 4 --H 8 --N 512 --d 64 --warmup 30 --iters 1
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   USES_TERMINAL VERBATIM
 )
@@ -94,11 +103,11 @@ add_dependencies(trace-fa2   flashattn)
 
 enable_testing()
 add_test(NAME correctness COMMAND flashattn --check-only)
-if(Python3_Interpreter_FOUND)
-  add_test(NAME pytorch_correctness
-           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_pytorch.py
-                   --binary $<TARGET_FILE:flashattn>)
-endif()
+add_test(NAME benchmark_contract
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_benchmark.py)
+add_test(NAME pytorch_correctness
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_pytorch.py
+                 --binary $<TARGET_FILE:flashattn>)
 
 find_program(COMPUTE_SANITIZER_EXECUTABLE compute-sanitizer
              HINTS "${CUDAToolkit_BIN_DIR}/../compute-sanitizer")

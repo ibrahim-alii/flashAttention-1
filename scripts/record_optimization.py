@@ -1,96 +1,72 @@
 #!/usr/bin/env python3
-"""Append a human-readable, labeled benchmark result to OPTIMIZATION_RESULTS.md."""
+"""append a brief result and picture to OPTIMIZATION_RESULTS.md."""
 
 from __future__ import annotations
 
 import argparse
-import csv
-from datetime import date
+import os
 from pathlib import Path
+
+from compare import SUITE, compare_environments, load_rows, validate_suite
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CSV = ROOT / "results" / "bench.csv"
 DEFAULT_LOG = ROOT / "OPTIMIZATION_RESULTS.md"
-KEY_FIELDS = ("kernel", "B", "H", "N", "d", "causal", "dtype")
-REQUIRED_FIELDS = {
-    *KEY_FIELDS, "warmup_iters", "benchmark_iters", "median_ms", "min_ms",
-    "p90_ms", "gflops", "gpu", "cuda_version", "git_commit", "label",
-}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--label", required=True, help="label just recorded in the benchmark CSV")
-    parser.add_argument("--summary", required=True, help="what changed")
-    parser.add_argument("--why", required=True, help="why the result likely improved or regressed")
+    parser.add_argument("--summary", required=True, help="short, descriptive entry heading")
+    parser.add_argument("--why", required=True, help="measured result and interpretation")
+    parser.add_argument("--picture", required=True, type=Path, help="chart or nsight screenshot to embed")
     parser.add_argument("--baseline", help="prior label to compare against")
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV)
     parser.add_argument("--log", type=Path, default=DEFAULT_LOG)
     return parser.parse_args()
 
 
-def load_rows(path: Path) -> list[dict[str, str]]:
-    if not path.is_file():
-        raise SystemExit(f"no benchmark CSV at {path}; run scripts/bench.ps1 <label> first")
-    with path.open(newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    if not rows or not REQUIRED_FIELDS.issubset(rows[0]):
-        raise SystemExit(f"{path} has an older schema; re-baseline before recording results")
-    return rows
-
-
-def latest(rows: list[dict[str, str]], label: str) -> dict[tuple[str, ...], dict[str, str]]:
-    picked: dict[tuple[str, ...], dict[str, str]] = {}
-    for row in rows:
-        if row["label"] == label:
-            picked[tuple(row[field] for field in KEY_FIELDS)] = row
-    if not picked:
-        raise SystemExit(f"label {label!r} is absent from the CSV")
-    return picked
-
-
-def shape(row: dict[str, str]) -> str:
-    causal = ", causal" if row["causal"] == "1" else ""
-    return f"B={row['B']} H={row['H']} N={row['N']} d={row['d']}{causal}"
-
-
 def main() -> int:
     args = parse_args()
-    current = latest(load_rows(args.csv), args.label)
-    baseline = latest(load_rows(args.csv), args.baseline) if args.baseline else None
+    if not args.picture.is_file():
+        raise SystemExit(f"picture not found: {args.picture}")
+    rows = load_rows(args.csv)
+    current = validate_suite(rows, args.label)
+    baseline = validate_suite(rows, args.baseline) if args.baseline else None
     if baseline:
-        if set(current) != set(baseline):
-            raise SystemExit("cannot compare: benchmark variants or shapes differ")
+        compare_environments(args.csv, args.baseline, args.label)
         for key in current:
-            for field in ("gpu", "cuda_version", "warmup_iters", "benchmark_iters"):
+            for field in ("gpu", "cuda_version"):
                 if current[key][field] != baseline[key][field]:
                     raise SystemExit(f"cannot compare: {field} differs for {current[key]['kernel']}")
 
-    first = next(iter(current.values()))
     lines = [
-        f"\n## {args.label} — {date.today().isoformat()}\n",
-        f"**Change:** {args.summary}\n",
-        f"**Interpretation:** {args.why}\n",
-        f"**Environment:** {first['gpu']}, CUDA {first['cuda_version']}, commit `{first['git_commit']}`. ",
-        f"Suite warmup/timed iterations: {first['warmup_iters']}/{first['benchmark_iters']}.\n",
-        "| Variant | Shape | Median | Min | P90 | GFLOP/s | Delta vs baseline |\n",
-        "|---|---|---:|---:|---:|---:|---:|\n",
+        f"\n## {args.summary}\n\n",
+        f"{args.why}\n\n",
+        "| case | naive, ms | fa1, ms | fa2, ms |\n",
+        "|---|---:|---:|---:|\n",
     ]
-    for key in sorted(current):
-        row = current[key]
-        delta = "—"
-        if baseline:
-            old_ms = float(baseline[key]["median_ms"])
-            new_ms = float(row["median_ms"])
-            delta = f"{100.0 * (new_ms - old_ms) / old_ms:+.1f}%"
-        lines.append(
-            f"| {row['kernel']} | {shape(row)} | {float(row['median_ms']):.3f} ms | "
-            f"{float(row['min_ms']):.3f} ms | {float(row['p90_ms']):.3f} ms | "
-            f"{float(row['gflops']):.2f} | {delta} |\n"
-        )
+    for b, h, n, d, causal, _, _ in SUITE:
+        cells = [f"n={n} d={d}" + (" causal" if causal else "")]
+        for kernel in ("naive", "flash_v1", "flash_v2"):
+            key = (kernel, str(b), str(h), str(n), str(d), str(int(causal)), "fp32")
+            new_ms = float(current[key]["median_ms"])
+            cell = f"{new_ms:.3f}"
+            if baseline:
+                old_ms = float(baseline[key]["median_ms"])
+                cell += f" ({100.0 * (new_ms - old_ms) / old_ms:+.1f}%)"
+            cells.append(cell)
+        lines.append("| " + " | ".join(cells) + " |\n")
     if baseline:
-        lines.append(f"\nNegative delta means faster. Baseline label: `{args.baseline}`.\n")
+        lines.append(f"\nnegative delta means faster. baseline label: `{args.baseline}`.\n")
+    picture = Path(os.path.relpath(args.picture.resolve(), args.log.parent.resolve())).as_posix()
+    directory = args.csv.parent if args.csv.parent.name == args.label else args.csv.parent / args.label
+    data_file = directory / "bench.csv"
+    if not data_file.is_file():
+        data_file = args.csv
+    data = Path(os.path.relpath(data_file.resolve(), args.log.parent.resolve())).as_posix()
+    lines.append(f"\n![profile evidence](<{picture}>)\n\n[data](<{data}>); run `{args.label}`.\n")
     with args.log.open("a", encoding="utf-8", newline="\n") as handle:
         handle.writelines(lines)
     print(f"Recorded {args.label!r} in {args.log}")
