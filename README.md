@@ -29,6 +29,18 @@ tools passed; leak checks reported zero bytes leaked. the naive softmax needed
 a synchronization fix. fa2 is unchanged. clock policy changes the ranking,
 so fixed-clock and boost timings are separate references.
 
+fa2 takes 17.9% less time than naive at 900 mhz, but 22.6% more time in the
+single normal-boost run. it is not consistently faster yet. naive is also a
+scalar implementation, so this is not a comparison with optimized library attention.
+
+the fa2 baseline already has tiled online softmax, final-only normalization,
+parallel query blocks, and sliced-q warp ownership. it does not use tensor cores,
+and source arrays still generate local-memory traffic. next are register placement,
+less duplicated softmax work, and tile/layout tuning. tensor cores require a
+separate precision baseline. the design follows section 3 of the
+[fa2 paper](https://tridao.me/publications/flash2/flash2.pdf); proposed changes
+still need measured results.
+
 ## build and test
 
 use visual studio 2022 build tools, the windows sdk, the cuda toolkit, and an
