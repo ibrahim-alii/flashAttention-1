@@ -367,6 +367,7 @@ int main(int argc, char** argv) {
     const RunEnv env = probe_env(prop);
     printf("device: %s  sm_%d%d  CUDA %s  git %s\n", prop.name, prop.major, prop.minor,
            env.cuda.c_str(), env.git_commit.c_str());
+    printf("fa2 stage: %s\n", FA2_STAGE);
     bool ok = true;
     if (!skip_check) {
         const TimeStats stats = summarize({10, 1, 9, 2, 8, 3, 7, 4, 6, 5});

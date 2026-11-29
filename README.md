@@ -7,7 +7,7 @@ implementations of naive attention, flashattention-1, and flashattention-2.
 
 - `src/naive_attention.cu`: materialized scores, softmax, and the output product.
 - `src/flash_attention_v1.cu`: tiled attention with online softmax.
-- `src/flash_attention_v2.cu`: query-parallel attention with sliced-q warps.
+- `src/fa2/*.cu`: cumulative fa2 stages with query-parallel, sliced-q warps.
 - `src/main.cu`: correctness checks, timing, and csv output.
 
 fa2 supports head dimensions 32, 64, and 128. the kernels support causal masking
@@ -80,6 +80,35 @@ ctest --preset default
 tests compare outputs with a double-precision cpu reference and pytorch math
 sdpa. when compute sanitizer is installed, ctest also checks the naive softmax
 for shared-memory races.
+
+## fa2 stages
+
+each file is a complete kernel based on the previous accepted stage. earlier
+stages remain available for comparisons; the default build uses stage 03.
+
+| stage | kernel file | added change |
+|---|---|---|
+| 00 | `src/fa2/00_baseline.cu` | original scalar fa2 |
+| 01 | `src/fa2/01_register_residency.cu` | stage 00 plus register residency |
+| 02 | `src/fa2/02_online_softmax.cu` | stage 01 plus the softmax update |
+| 03 | `src/fa2/03_register_tiling.cu` | stage 02 plus two query rows per warp |
+
+build a stage in its own directory, then use the same tests and run options:
+
+```powershell
+cmake --preset default -B build/stages/01 -DFA2_STAGE=01_register_residency
+cmake --build build/stages/01 --config Release
+ctest --test-dir build/stages/01 -C Release --output-on-failure
+build/stages/01/Release/flashattn.exe --variant flash_v2 --B 4 --H 8 --N 512 --d 64 --warmup 30 --iters 100
+```
+
+`flash_v2` runs the selected stage. configure and program output name the stage;
+naive attention, fa1, and the six-case benchmark suite stay the same. stage
+selection changes no kernel arithmetic, allocations, or synchronization.
+
+the controlled benchmark script also accepts `-Fa2Stage`, for example
+`powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 registers -Fa2Stage 01_register_residency`.
+it records the stage with each run. omitting the option selects stage 03.
 
 ## benchmark
 

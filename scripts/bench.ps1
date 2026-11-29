@@ -5,7 +5,9 @@ param(
     [string]$Csv = "results/bench.csv",
     [string]$Preset = "default",
     [ValidateRange(1, 10000)]
-    [int]$ClockMHz = 900
+    [int]$ClockMHz = 900,
+    [ValidateSet('00_baseline', '01_register_residency', '02_online_softmax', '03_register_tiling')]
+    [string]$Fa2Stage = "03_register_tiling"
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,7 +32,7 @@ if (Test-Path -LiteralPath $Csv) {
 }
 
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-cmake --preset $Preset 2>&1 | Tee-Object -FilePath "$runDir/build.txt"
+cmake --preset $Preset "-DFA2_STAGE=$Fa2Stage" 2>&1 | Tee-Object -FilePath "$runDir/build.txt"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 cmake --build --preset $Preset 2>&1 | Tee-Object -FilePath "$runDir/build.txt" -Append
 if ($LASTEXITCODE -ne 0) { throw "Build failed; refusing to time an older binary." }
@@ -42,9 +44,10 @@ $binary = Join-Path $root "build/Release/flashattn.exe"
 if (-not (Test-Path -LiteralPath $binary)) {
     throw "flashattn executable not found at $binary"
 }
+$Fa2Stage | Out-File "$runDir/fa2-stage.txt" -Encoding utf8
 git rev-parse HEAD | Out-File "$runDir/commit.txt" -Encoding utf8
 git diff HEAD | Out-File "$runDir/source.patch" -Encoding utf8
-Get-FileHash $binary, src/*.cu, include/*.h, CMakeLists.txt, CMakePresets.json, scripts/*.py, scripts/bench.ps1 |
+Get-FileHash $binary, src/*.cu, src/fa2/*.cu, include/*.h, CMakeLists.txt, CMakePresets.json, scripts/*.py, scripts/bench.ps1 |
     ConvertTo-Json | Out-File "$runDir/hashes.json" -Encoding utf8
 nvcc --version | Out-File "$runDir/toolchain.txt" -Encoding utf8
 
