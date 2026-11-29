@@ -38,9 +38,13 @@ implementations, not optimized library baselines.
 
 | change | what it does | result |
 |---|---|---|
-| register residency and compile-time specialization | specialize d=32/64/128 and unroll array access to remove local-memory traffic | accepted; 38.0% less time at 900 mhz, 57.9% under boost versus original fa2 |
+| multi-head parallelism | run batch, heads, and query tiles across the grid | present in the original baseline |
+| warp partitioning | give each warp independent query rows with shared k/v tiles | present in the original baseline; extended by stage 03 |
+| register residency and compile-time specialization, including s in registers | keep score tiles and other fragments in registers through specialization and unrolled indexing | accepted; 38.0% less time at 900 mhz, 57.9% under boost versus original fa2 |
 | online-softmax update | use the updated running maximum directly, removing a separate tile rescale while preserving masked-tile handling | accepted; 0.51% less time at 900 mhz, 1.12% under boost versus register residency |
 | 2d register tiling | reuse key/value loads across two query rows per warp | accepted; 15.85% less time at 900 mhz, 16.52% under boost versus the softmax update |
+| causal tile skipping | skip fully future tiles before loading k/v or computing scores | planned; causal workloads only; gain unmeasured |
+| double buffering | overlap the next k/v tile load with computation on the current tile | planned experiment; extra shared memory and synchronization; gain unmeasured |
 
 register residency removes local loads/stores in the captured d=64 case.
 registers per thread rise from 56 to 80 and achieved occupancy falls from 65.84%
@@ -58,6 +62,9 @@ register tiling uses two query rows per warp and eight warps per block. measured
 shared-load instructions halve from 33.55 million to 16.78 million. registers per
 thread rise from 79 to 128 and occupancy falls from 49.29% to 32.96%; all six
 regression timings improve. correctness, boundary, sanitizer, and leak checks pass.
+
+s in registers is part of stage 01, not an additional measured speedup.
+the original baseline used source arrays that generated local-memory traffic.
 
 the original fa2 baseline already has tiled online softmax, final-only
 normalization, parallel query blocks, and sliced-q warp ownership. the design
