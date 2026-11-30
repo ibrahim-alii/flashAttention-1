@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/readme/title.svg" alt="flash attention" width="680" />
+  <img src="assets/readme/title.png" alt="flash attention" width="680" />
 </p>
 
 <p align="center">
