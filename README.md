@@ -34,6 +34,7 @@ fixed runs lock core/memory to 900/7001 mhz; boost uses automatic clocks.
 | async staging and double buffering, stage 05 | 5.824 | 368.73 | 2.774 | 774.15 |
 | warp all-reduce, stage 06 | 5.226 | 410.92 | 2.500 | 858.96 |
 | base-2 softmax, stage 07 | 5.149 | 417.09 | 2.457 | 874.18 |
+| subwarp query tiling, stage 08 | 3.034 | 707.78 | 1.455 | 1475.84 |
 
 ### causal
 
@@ -49,9 +50,10 @@ fixed runs lock core/memory to 900/7001 mhz; boost uses automatic clocks.
 | async staging and double buffering, stage 05 | 3.157 | 340.07 | 1.472 | 729.25 |
 | warp all-reduce, stage 06 | 2.828 | 379.64 | 1.332 | 806.09 |
 | base-2 softmax, stage 07 | 2.789 | 384.94 | 1.320 | 813.48 |
+| subwarp query tiling, stage 08 | 1.670 | 642.90 | 0.795 | 1351.28 |
 
-stages 00-06 use the matched backfill measurements. stage 07 uses three fresh
-alternating pairs against stage 06. all runs interleave the three kernels with
+stages 00-06 use the matched backfill measurements. stages 07-08 use three fresh
+alternating pairs against their preceding stage. all runs interleave the three kernels with
 the same counts. the naive/fa1 table rows use the stage 06 runs. these are scalar
 implementations, not optimized library baselines.
 
@@ -99,6 +101,7 @@ acceptance measurements and profiles remain in the local results log.
 | 05 | async k/v staging and double buffering | use 16-byte async copies; two buffers for d=32/64, one for d=128 | 6.26% / 6.15% | 7.70% / 8.15% |
 | 06 | warp all-reduce | replace reduction plus broadcast with a five-step butterfly sum | 10.27% / 10.42% | 9.87% / 9.53% |
 | 07 | base-2 softmax | fold the exponential base conversion into the score scale | 1.39% / 1.48% | 1.50% / 1.68% |
+| 08 | subwarp query tiling | give each 16-lane group two queries and share k/v across more queries per block | 41.02% / 40.08% | 40.66% / 40.12% |
 
 s in registers belongs to stage 01. the original source arrays generated local
 loads/stores; these disappear in the captured d=64 case. registers per thread
@@ -130,6 +133,12 @@ base-2 softmax reduces captured non-causal multiply instructions from
 same register counts and spill frames. six new reference fixtures cover tiny
 probabilities multiplied by large values.
 
+subwarp tiling reduces headline shuffles from 41.94 million to
+16.78 million. each warp handles four queries; query rows per block
+rise from 16 to 32. registers stay at 128 for d=64/128, with compiler spill
+frames of 24/88 bytes. the added local traffic is retained because every
+measured regression case improves.
+
 accepted stages pass cpu-reference and pytorch checks, boundary cases, and
 sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
@@ -142,7 +151,7 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 | further ptx | address another measured generated-code cost if identified |
 
 k/v vectorized async copies and double buffering are included in stage 05.
-remaining planned gains are unmeasured; stage 07 is the latest accepted kernel.
+remaining planned gains are unmeasured; stage 08 is the latest accepted kernel.
 
 ## build and test
 
@@ -164,7 +173,7 @@ for shared-memory races.
 ## fa2 stages
 
 each file is a complete kernel based on the previous accepted stage. earlier
-stages remain available for comparisons; the default build uses stage 07.
+stages remain available for comparisons; the default build uses stage 08.
 
 | stage | kernel file | added change |
 |---|---|---|
@@ -176,6 +185,7 @@ stages remain available for comparisons; the default build uses stage 07.
 | 05 | `src/fa2/05_double_buffering.cu` | stage 04 plus async k/v staging with per-dimension buffer counts |
 | 06 | `src/fa2/06_warp_all_reduce.cu` | stage 05 plus butterfly reduction without a separate broadcast |
 | 07 | `src/fa2/07_base2_softmax.cu` | stage 06 plus base-2 softmax with subnormal support |
+| 08 | `src/fa2/08_subwarp_tiling.cu` | stage 07 plus 16-lane query groups and 32 query rows per block |
 
 build a stage in its own directory, then use the same tests and run options:
 
@@ -188,12 +198,12 @@ build/stages/01/Release/flashattn.exe --variant flash_v2 --B 4 --H 8 --N 512 --d
 
 `flash_v2` runs the selected stage. configure and program output name the stage;
 naive attention and fa1 stay the same. the suite has seven shapes and 21 rows;
-comparisons require a complete matching suite. stage
+comparisons require a complete matching suite.
 the benchmark harness is shared by all stages.
 
 the controlled benchmark script also accepts `-Fa2Stage`, for example
 `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 registers -Fa2Stage 01_register_residency`.
-it records the stage with each run. omitting the option selects stage 07.
+it records the stage with each run. omitting the option selects stage 08.
 
 ## benchmark
 
