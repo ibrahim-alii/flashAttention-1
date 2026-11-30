@@ -6,8 +6,8 @@ param(
     [string]$Preset = "default",
     [ValidateRange(1, 10000)]
     [int]$ClockMHz = 900,
-    [ValidateSet('00_baseline', '01_register_residency', '02_online_softmax', '03_register_tiling', '04_causal_tile_skipping', '05_double_buffering', '06_warp_all_reduce')]
-    [string]$Fa2Stage = "06_warp_all_reduce"
+    [ValidateSet('00_baseline', '01_register_residency', '02_online_softmax', '03_register_tiling', '04_causal_tile_skipping', '05_double_buffering', '06_warp_all_reduce', '07_base2_softmax')]
+    [string]$Fa2Stage = "07_base2_softmax"
 )
 
 $ErrorActionPreference = "Stop"
