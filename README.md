@@ -147,12 +147,30 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
 | change | purpose and status |
 |---|---|
-| tensor cores using wmma/mma | accelerate both matrix products; separate fp16/bf16 or tf32 accuracy and performance baseline required |
+| tensor cores using wmma/mma | stage 09 qk prototype implemented on its experiment branch; output product remains scalar; performance and acceptance pending |
 | shared-memory layout changes | address measured bank conflicts or access inefficiencies if present |
 | further ptx | address another measured generated-code cost if identified |
 
 k/v vectorized async copies and double buffering are included in stage 05.
 remaining planned gains are unmeasured; stage 08 is the latest accepted kernel.
+
+### tensor-core experiment
+
+[stage 09](https://github.com/ibrahim-alii/flashAttention-2/tree/perf/fa2-tensor-cores)
+uses wmma for `qkᵀ`, combining three tf32 products with fp32 accumulation.
+softmax and `p·v` remain fp32. it changes query ownership and uses a shared
+score tile while retaining online softmax, causal tile skipping, and async
+k/v staging. it does not store a full n by n score matrix.
+
+the candidate passes 60 existing reference cases, 24 extra accuracy cases,
+90 boundary cases, and eight sanitizer checks, with zero allocation leaks.
+the existing fp32 error limits remain unchanged. its math profile is labeled
+`fp32_tf32x3_qk` to distinguish it from scalar fp32.
+
+performance measurements and nsight screenshots are pending ac power.
+the candidate uses extra shared memory and reaches 254 registers per thread
+at d=128; correctness does not establish a speedup. stage 08 remains the
+default on main. build and test instructions for stage 09 are on its branch.
 
 ## build and test
 
