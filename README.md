@@ -27,12 +27,26 @@ median of three run medians, with 30 warmups and 100 timed iterations per run:
 | fa2 with register residency | 7.406 | 289.96 | 3.582 | 599.56 |
 | fa2 with online-softmax update | 7.365 | 291.60 | 3.542 | 606.29 |
 | fa2 with register tiling | 6.191 | 346.87 | 2.977 | 721.47 |
+| fa2 with causal tile skipping | 6.205 | 346.06 | 3.003 | 715.02 |
 
 baseline and candidate runs alternate order. boost uses automatic clocks and is
 a separate comparison. each optimization's gain uses fresh paired controls from
 the previous accepted version. effective gflop/s counts the two matrix products and
 divides by total kernel time, including softmax and reductions. these are scalar
 implementations, not optimized library baselines.
+
+causal results use the same fp32 b=4 h=8 d=64, with n=2048, 10 warmups,
+and 20 timed iterations. values are medians of three run medians:
+
+| implementation | 900 mhz, ms | 900 mhz, gflop/s | boost, ms | boost, gflop/s |
+|---|---:|---:|---:|---:|
+| fa2 stage 03 | 92.626 | 185.47 | 51.324 | 334.73 |
+| fa2 stage 04, causal tile skipping | 48.962 | 350.89 | 27.054 | 635.01 |
+
+stage 04 takes 47.14% less time at fixed clocks and 47.29% under automatic
+boost. causal gflop/s counts useful triangular work. its paired non-causal
+changes are -0.07% at fixed clocks and +0.24% under boost, with overlapping
+boost run ranges; no material non-causal gain is claimed.
 
 ## optimizations
 
@@ -57,11 +71,12 @@ each one. the design follows section 3 of the
 all stages are cumulative. time reductions use fresh paired measurements against
 the previous stage, so they can differ from ratios of the rounded results above.
 
-| stage | change | what it does | less time at 900 mhz | less time under boost |
-|---|---|---|---:|---:|
-| 01 | register residency and compile-time specialization | keep s and other fragments in registers with constant indexing and unrolling | 38.0% | 57.9% |
-| 02 | online-softmax simplification | use the updated running maximum directly and remove a separate tile rescale | 0.51% | 1.12% |
-| 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | 15.85% | 16.52% |
+| stage | change | what it does | measured workload | less time at 900 mhz | less time under boost |
+|---|---|---|---|---:|---:|
+| 01 | register residency and compile-time specialization | keep s and other fragments in registers with constant indexing and unrolling | non-causal n=512 | 38.0% | 57.9% |
+| 02 | online-softmax simplification | use the updated running maximum directly and remove a separate tile rescale | non-causal n=512 | 0.51% | 1.12% |
+| 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | non-causal n=512 | 15.85% | 16.52% |
+| 04 | causal tile skipping | skip fully future k/v tiles before loading or computing them | causal n=2048 | 47.14% | 47.29% |
 
 s in registers belongs to stage 01. the original source arrays generated local
 loads/stores; these disappear in the captured d=64 case. registers per thread
@@ -74,6 +89,9 @@ register tiling halves measured shared-load instructions from 33.55 million to
 16.78 million. registers rise from 79 to 128 and occupancy falls from 49.29% to
 32.96%; all six regression timings improve.
 
+causal tile skipping reduces measured shared-load instructions by 49.22% in
+the causal n=2048 profile. register counts and local-memory traffic are unchanged.
+
 accepted stages pass cpu-reference and pytorch checks, boundary cases, and
 sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
@@ -81,7 +99,6 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
 | change | purpose and status |
 |---|---|
-| causal tile skipping | stage 04 implemented for causal workloads; correctness checks pass, paired timings and profiling pending |
 | double buffering | overlap the next k/v load with current computation; planned experiment with extra shared-memory and synchronization costs |
 | tensor cores using wmma/mma | accelerate both matrix products; separate fp16/bf16 or tf32 accuracy and performance baseline required |
 | vectorized loads | reduce load instruction count if the profile supports it |
@@ -89,7 +106,7 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 | async copies | test global-to-shared copies if load latency or copy instructions warrant it; may be used with double buffering |
 | handwritten ptx | address a specific generated-code problem if one is identified |
 
-all experimental gains are unmeasured. stage 03 remains the latest accepted kernel.
+all planned gains are unmeasured. stage 04 is the latest accepted kernel.
 
 ## build and test
 
@@ -111,7 +128,7 @@ for shared-memory races.
 ## fa2 stages
 
 each file is a complete kernel based on the previous accepted stage. earlier
-stages remain available for comparisons; the default build uses stage 03.
+stages remain available for comparisons; the default build uses stage 04.
 
 | stage | kernel file | added change |
 |---|---|---|
@@ -119,11 +136,7 @@ stages remain available for comparisons; the default build uses stage 03.
 | 01 | `src/fa2/01_register_residency.cu` | stage 00 plus register residency |
 | 02 | `src/fa2/02_online_softmax.cu` | stage 01 plus the softmax update |
 | 03 | `src/fa2/03_register_tiling.cu` | stage 02 plus two query rows per warp |
-| 04, experimental | `src/fa2/04_causal_tile_skipping.cu` | stage 03 plus skipping fully future causal tiles |
-
-stage 04 passes all four test targets, 90 boundary cases, and all four sanitizer
-tools, with zero leaked bytes in the benchmark check. timing and profiler
-evidence are pending; it is available through `-DFA2_STAGE=04_causal_tile_skipping`.
+| 04 | `src/fa2/04_causal_tile_skipping.cu` | stage 03 plus skipping fully future causal tiles |
 
 build a stage in its own directory, then use the same tests and run options:
 
@@ -140,7 +153,7 @@ selection changes no kernel arithmetic, allocations, or synchronization.
 
 the controlled benchmark script also accepts `-Fa2Stage`, for example
 `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 registers -Fa2Stage 01_register_residency`.
-it records the stage with each run. omitting the option selects stage 03.
+it records the stage with each run. omitting the option selects stage 04.
 
 ## benchmark
 
@@ -151,12 +164,18 @@ attention, and d=128 as regression checks.
 run the suite from administrator developer powershell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 my-run
+try {
+  nvidia-smi --lock-memory-clocks=7001,7001
+  if ($LASTEXITCODE -ne 0) { throw "memory clock lock failed" }
+  powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 my-run
+} finally { nvidia-smi --reset-memory-clocks }
 python scripts/compare.py old-run my-run
 ```
 
 the script builds, requires tests to pass, requests a 900 mhz sm clock, and
-records clock telemetry. use `-ClockMHz` for a different target and establish
+records clock telemetry. memory is locked separately at 7001 mhz on the recorded
+gpu to prevent state changes between cases. automatic-boost validation resets
+both locks. use `-ClockMHz` for a different core target and establish
 a new reference afterward. automatic clocks are restored when the run exits.
 comparisons reject mismatched environments, incomplete suites, duplicate
 cases, and clock samples outside the accepted range.
@@ -171,10 +190,16 @@ the fa2 preset captures one n=512, d=64 launch after 30 warmups. use the same
 clock policy when comparing profiles:
 
 ```powershell
-nvidia-smi --lock-gpu-clocks=900,900
-if ($LASTEXITCODE -ne 0) { throw "clock lock failed" }
-try { cmake --build --preset profile-fa2 }
-finally { nvidia-smi --reset-gpu-clocks }
+try {
+  nvidia-smi --lock-memory-clocks=7001,7001
+  if ($LASTEXITCODE -ne 0) { throw "memory clock lock failed" }
+  nvidia-smi --lock-gpu-clocks=900,900
+  if ($LASTEXITCODE -ne 0) { throw "core clock lock failed" }
+  cmake --build --preset profile-fa2
+} finally {
+  nvidia-smi --reset-gpu-clocks
+  nvidia-smi --reset-memory-clocks
+}
 ncu-ui flash_v2_report.ncu-rep
 ```
 

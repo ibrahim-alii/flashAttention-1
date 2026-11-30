@@ -9,7 +9,7 @@ project(flashattn LANGUAGES CUDA)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-set(FA2_STAGE "03_register_tiling" CACHE STRING "Cumulative fa2 implementation")
+set(FA2_STAGE "04_causal_tile_skipping" CACHE STRING "Cumulative fa2 implementation")
 set(FA2_STAGES 00_baseline 01_register_residency 02_online_softmax 03_register_tiling 04_causal_tile_skipping)
 set_property(CACHE FA2_STAGE PROPERTY STRINGS ${FA2_STAGES})
 if(NOT FA2_STAGE IN_LIST FA2_STAGES)
