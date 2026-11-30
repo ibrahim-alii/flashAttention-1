@@ -109,7 +109,7 @@ static RunEnv probe_env(const cudaDeviceProp& prop) {
 static bool read_binary(const std::string& path, float* dst, size_t bytes) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
-    const bool ok = fread(dst, 1, bytes, f) == bytes;
+    const bool ok = fread(dst, 1, bytes, f) == bytes && fgetc(f) == EOF;
     fclose(f);
     return ok;
 }
@@ -135,6 +135,7 @@ struct BenchOptions {
     Variant selected = Variant::all;
     const char* csv_path = nullptr;
     const char* label = "unlabeled";
+    const char* input_dir = nullptr;
 };
 
 static bool run_one(Variant variant, DeviceBuffers& buf, const AttnShape& s) {
@@ -248,7 +249,17 @@ static bool run_benchmark(const AttnShape& s, const BenchOptions& opt, const Run
     const long long n = s.qkv_elems();
     const size_t bytes = (size_t)n * sizeof(float);
     std::vector<float> q(n), k(n), v(n), output(n);
-    fill_random(q.data(), n, 11u); fill_random(k.data(), n, 22u); fill_random(v.data(), n, 33u);
+    if (opt.input_dir) {
+        const std::string root(opt.input_dir);
+        if (!read_binary(root + "/Q.bin", q.data(), bytes) ||
+            !read_binary(root + "/K.bin", k.data(), bytes) ||
+            !read_binary(root + "/V.bin", v.data(), bytes)) {
+            fprintf(stderr, "could not read benchmark Q.bin, K.bin, and V.bin from %s\n", opt.input_dir);
+            return false;
+        }
+    } else {
+        fill_random(q.data(), n, 11u); fill_random(k.data(), n, 22u); fill_random(v.data(), n, 33u);
+    }
     DeviceBuffers buf;
     buf.alloc(s, use_naive, use_v1);
     CUDA_CHECK(cudaMemcpy(buf.Q, q.data(), bytes, cudaMemcpyHostToDevice));
@@ -335,6 +346,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "all dimensions and --iters must be positive; --warmup must be non-negative\n");
         return 1;
     }
+    if (input_dir && suite_mode) {
+        fprintf(stderr, "--input-dir requires a single shape, not --suite\n");
+        return 1;
+    }
+    options.input_dir = input_dir;
     if (run_only) {
         if (!input_dir || !output_path || options.selected == Variant::all) {
             fprintf(stderr, "--run-only requires --input-dir, --output, and one --variant\n"); return 1;

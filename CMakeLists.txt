@@ -118,6 +118,9 @@ add_test(NAME benchmark_contract
 add_test(NAME pytorch_correctness
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_pytorch.py
                  --binary $<TARGET_FILE:flashattn>)
+add_test(NAME library_contract
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_library.py
+                 --binary $<TARGET_FILE:flashattn>)
 
 find_program(COMPUTE_SANITIZER_EXECUTABLE compute-sanitizer
              HINTS "${CUDAToolkit_BIN_DIR}/../compute-sanitizer")

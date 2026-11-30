@@ -18,39 +18,40 @@ precision are outside the current scope.
 
 rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64 for both modes. each value is the
 median of three run medians, with 30 warmups and 100 timed iterations per run.
-fixed runs lock core/memory to 900/7001 mhz; boost uses automatic clocks.
+headline results use normal boost with automatic core and memory clocks.
+controlled 900/7001 mhz comparisons remain in the local detailed results log.
 
 ### non-causal
 
-| implementation | 900 mhz, ms | 900 mhz, gflop/s | boost, ms | boost, gflop/s |
-|---|---:|---:|---:|---:|
-| naive | 14.546 | 147.64 | 6.857 | 313.19 |
-| fa1 | 71.435 | 30.06 | 33.979 | 63.20 |
-| original fa2, stage 00 | 11.784 | 182.24 | 8.530 | 251.74 |
-| register residency, stage 01 | 7.426 | 289.18 | 3.616 | 593.87 |
-| online-softmax update, stage 02 | 7.374 | 291.21 | 3.587 | 598.67 |
-| register tiling, stage 03 | 6.216 | 345.47 | 3.006 | 714.29 |
-| causal tile skipping, stage 04 | 6.213 | 345.67 | 3.005 | 714.55 |
-| async staging and double buffering, stage 05 | 5.824 | 368.73 | 2.774 | 774.15 |
-| warp all-reduce, stage 06 | 5.226 | 410.92 | 2.500 | 858.96 |
-| base-2 softmax, stage 07 | 5.149 | 417.09 | 2.457 | 874.18 |
-| subwarp query tiling, stage 08 | 3.034 | 707.78 | 1.455 | 1475.84 |
+| implementation | boost, ms | boost, gflop/s |
+| --- | ---: | ---: |
+| naive | 6.857 | 313.19 |
+| fa1 | 33.979 | 63.20 |
+| original fa2, stage 00 | 8.530 | 251.74 |
+| register residency, stage 01 | 3.616 | 593.87 |
+| online-softmax update, stage 02 | 3.587 | 598.67 |
+| register tiling, stage 03 | 3.006 | 714.29 |
+| causal tile skipping, stage 04 | 3.005 | 714.55 |
+| async staging and double buffering, stage 05 | 2.774 | 774.15 |
+| warp all-reduce, stage 06 | 2.500 | 858.96 |
+| base-2 softmax, stage 07 | 2.457 | 874.18 |
+| subwarp query tiling, stage 08 | 1.455 | 1475.84 |
 
 ### causal
 
-| implementation | 900 mhz, ms | 900 mhz, gflop/s | boost, ms | boost, gflop/s |
-|---|---:|---:|---:|---:|
-| naive | 8.971 | 119.69 | 4.229 | 253.90 |
-| fa1 | 36.693 | 29.26 | 17.461 | 61.49 |
-| original fa2, stage 00 | 11.463 | 93.67 | 8.023 | 133.84 |
-| register residency, stage 01 | 7.299 | 147.11 | 3.511 | 305.80 |
-| online-softmax update, stage 02 | 7.268 | 147.73 | 3.524 | 304.70 |
-| register tiling, stage 03 | 6.014 | 178.54 | 2.888 | 371.77 |
-| causal tile skipping, stage 04 | 3.364 | 319.15 | 1.603 | 669.82 |
-| async staging and double buffering, stage 05 | 3.157 | 340.07 | 1.472 | 729.25 |
-| warp all-reduce, stage 06 | 2.828 | 379.64 | 1.332 | 806.09 |
-| base-2 softmax, stage 07 | 2.789 | 384.94 | 1.320 | 813.48 |
-| subwarp query tiling, stage 08 | 1.670 | 642.90 | 0.795 | 1351.28 |
+| implementation | boost, ms | boost, gflop/s |
+| --- | ---: | ---: |
+| naive | 4.229 | 253.90 |
+| fa1 | 17.461 | 61.49 |
+| original fa2, stage 00 | 8.023 | 133.84 |
+| register residency, stage 01 | 3.511 | 305.80 |
+| online-softmax update, stage 02 | 3.524 | 304.70 |
+| register tiling, stage 03 | 2.888 | 371.77 |
+| causal tile skipping, stage 04 | 1.603 | 669.82 |
+| async staging and double buffering, stage 05 | 1.472 | 729.25 |
+| warp all-reduce, stage 06 | 1.332 | 806.09 |
+| base-2 softmax, stage 07 | 1.320 | 813.48 |
+| subwarp query tiling, stage 08 | 0.795 | 1351.28 |
 
 stages 00-06 use the matched backfill measurements. stages 07-08 use three fresh
 alternating pairs against their preceding stage. all runs interleave the three kernels with
@@ -92,16 +93,16 @@ negative values mean more time; small differences can be run noise. no material
 non-causal gain is claimed for tile skipping. the original
 acceptance measurements and profiles remain in the local results log.
 
-| stage | change | what it does | less time at 900 mhz | less time under boost |
-|---|---|---|---:|---:|
-| 01 | register residency and compile-time specialization | keep s and other fragments in registers with constant indexing and unrolling | 36.98% / 36.33% | 57.61% / 56.23% |
-| 02 | online-softmax simplification | use the updated running maximum and remove a separate tile rescale | 0.70% / 0.42% | 0.80% / -0.36% |
-| 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | 15.71% / 17.26% | 16.19% / 18.04% |
-| 04 | causal tile skipping | skip fully future k/v tiles before loading or computing them | 0.06% / 44.06% | 0.04% / 44.50% |
-| 05 | async k/v staging and double buffering | use 16-byte async copies; two buffers for d=32/64, one for d=128 | 6.26% / 6.15% | 7.70% / 8.15% |
-| 06 | warp all-reduce | replace reduction plus broadcast with a five-step butterfly sum | 10.27% / 10.42% | 9.87% / 9.53% |
-| 07 | base-2 softmax | fold the exponential base conversion into the score scale | 1.39% / 1.48% | 1.50% / 1.68% |
-| 08 | subwarp query tiling | give each 16-lane group two queries and share k/v across more queries per block | 41.02% / 40.08% | 40.66% / 40.12% |
+| stage | change | what it does | less time under boost |
+| --- | --- | --- | ---: |
+| 01 | register residency and compile-time specialization | keep s and other fragments in registers with constant indexing and unrolling | 57.61% / 56.23% |
+| 02 | online-softmax simplification | use the updated running maximum and remove a separate tile rescale | 0.80% / -0.36% |
+| 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | 16.19% / 18.04% |
+| 04 | causal tile skipping | skip fully future k/v tiles before loading or computing them | 0.04% / 44.50% |
+| 05 | async k/v staging and double buffering | use 16-byte async copies; two buffers for d=32/64, one for d=128 | 7.70% / 8.15% |
+| 06 | warp all-reduce | replace reduction plus broadcast with a five-step butterfly sum | 9.87% / 9.53% |
+| 07 | base-2 softmax | fold the exponential base conversion into the score scale | 1.50% / 1.68% |
+| 08 | subwarp query tiling | give each 16-lane group two queries and share k/v across more queries per block | 40.66% / 40.12% |
 
 s in registers belongs to stage 01. the original source arrays generated local
 loads/stores; these disappear in the captured d=64 case. registers per thread
@@ -234,6 +235,35 @@ cases, and clock samples outside the accepted range.
 each run saves csv data, test output, environment details, and source/binary
 hashes under `results/<label>/`. timings use cuda events and exclude allocation
 and host/device copies. median, minimum, p90, and effective gflop/s are recorded.
+
+### optimized library reference
+
+`scripts/bench_library.py` compares fa2 with pytorch's memory-efficient sdpa
+backend using fp32 inputs and tf32 disabled. it forces that backend; an
+unsupported build fails instead of falling back to math. this is an optimized
+library reference, separate from our original fa2 and from the official
+flashattention package. the installed windows build supports memory-efficient
+sdpa but does not include pytorch's flashattention backend.
+
+both implementations receive identical q/k/v values and use the seven suite
+shapes, matching warmups and timed iterations, and three alternating pairs.
+each output is checked against pytorch math sdpa before timing. reports retain
+input and binary hashes, errors, repeat medians, p90, effective gflop/s, and gpu
+telemetry. these runs use seeded normal inputs and a fresh native measurement;
+ratios do not use the historical readme timings.
+
+```powershell
+python scripts/bench_library.py --check-only --output results/library-check
+python scripts/bench_library.py --output results/library-boost
+```
+
+timing requires ac power and permission to reset both clock locks for normal
+boost. the check-only command does not change clocks. native and library calls
+run in separate processes, so this is not an interleaved single-process test.
+cuda events exclude transfers and reference calculations. native output is
+preallocated; sdpa manages its output and workspace through pytorch's allocator
+inside the call. these are gpu api timings, not isolated profiler durations.
+library performance results are pending; no library speed ratio is claimed yet.
 
 ## profile
 
