@@ -33,18 +33,24 @@ partitioning; this project builds and measures its own cuda implementations.
 
 ## the flash attention formula
 
-flash attention computes the standard attention formula using tiled memory access.
-for one head, q, k, and v each have shape n x d:
+flash attention computes scaled dot-product attention in tiles. for one head:
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/attention-dark.svg" />
-    <img src="assets/readme/attention-light.svg" alt="s = q times k transpose divided by sqrt(d); p = row-wise softmax(s); o = p times v" width="720" />
-  </picture>
-</p>
+$$
+s = \frac{qk^{\top}}{\sqrt{d}}, \qquad p = \text{softmax}(s), \qquad o = pv
+$$
 
-`qk^t` produces an n x n matrix of query-key scores. row-wise softmax turns the
-scaled scores into weights, and multiplying by v produces the n x d output.
+| symbol | meaning | shape |
+|---|---|---|
+| $q$ | queries: what each position looks for | $n \times d$ |
+| $k$ | keys: what each position is matched against | $n \times d$ |
+| $v$ | values: the information combined into the output | $n \times d$ |
+| $s$ | scaled query-key scores | $n \times n$ |
+| $p$ | attention weights after row-wise softmax | $n \times n$ |
+| $o$ | output: the weighted combination of values | $n \times d$ |
+
+here, $n$ is sequence length and $d$ is the head dimension. each output row
+combines the value rows according to its attention weights. $p$ names the
+weights, not the online-softmax algorithm.
 
 why divide by `sqrt(d)`? with roughly independent, unit-variance components,
 the dot-product variance grows with d. dividing by its square root keeps the
@@ -53,6 +59,63 @@ just because the head dimension is larger. for d=64, this means dividing by 8.
 
 causal attention masks future key positions to
 negative infinity before softmax; non-causal attention uses every key.
+
+### softmax and its denominator
+
+for query row $i$, stable softmax subtracts the row maximum before exponentiation:
+
+$$
+m_i = \max_j s_{ij}, \qquad
+\ell_i = \sum_j e^{s_{ij}-m_i}, \qquad
+p_{ij} = \frac{e^{s_{ij}-m_i}}{\ell_i}
+$$
+
+- $m_i$ keeps exponentials from overflowing. subtracting it preserves the weights.
+- $\ell_i$ is the denominator, the sum of the shifted exponentials.
+- dividing by $\ell_i$ makes the weights in a row sum to one.
+
+### online softmax and rescaling
+
+the fa2 kernel processes one k/v tile at a time. for each query row it keeps
+three running values instead of storing the full score and probability rows:
+
+| running value | meaning | code |
+|---|---|---|
+| $m$ | largest score seen so far | `running_max` |
+| $\ell$ | denominator for the keys seen so far | `running_sum` |
+| $a$ | unnormalized weighted-value sum, an output numerator | `o_fragment` |
+
+for the next tile $t$, the update is:
+
+$$
+m' = \max\left(m,\max_{j \in t}s_j\right), \qquad
+\alpha = e^{m-m'}, \qquad w_j = e^{s_j-m'}
+$$
+
+$$
+\ell' = \alpha\ell + \sum_{j \in t}w_j, \qquad
+a' = \alpha a + \sum_{j \in t}w_jv_j
+$$
+
+the tile weights $w_j$ are still unnormalized. when a new tile raises the
+maximum, $\alpha$ rescales both the old denominator and the old output numerator
+to that new maximum. rescaling only one would give the wrong result.
+
+for example, if the maximum rises from 2 to 3, both old sums are multiplied by
+$e^{-1}$ before adding the new tile. if the maximum stays the same, $\alpha=1$.
+
+start with $m=-\infty$, $\ell=0$, and $a=0$. the first valid tile uses
+$\alpha=0$; fully masked tiles contribute zero. after the last tile, normalize once:
+
+$$
+o = \frac{a}{\ell}
+$$
+
+this is online softmax: update the statistics as tiles arrive. it computes the
+same attention operation, subject to floating-point rounding, without writing
+the full $s$ or $p$ matrices to global memory. later kernels use equivalent
+base-2 exponentials. see [the optimization guide](optimizations.md) for how
+each implementation changes the work around these updates.
 
 <p align="center">
   <img src="assets/readme/tiling.png" alt="tiled flash attention dataflow between global memory and on-chip memory" width="500" />
@@ -105,8 +168,10 @@ the original fa2 baseline already had fused tiling, online softmax, final-only
 normalization, batch/head and query-block parallelism, sliced-q warp ownership,
 and coalesced k/v loads. those are starting features, not new speedup claims.
 
-each accepted kernel has its own cumulative file in `src/fa2/`. paired latency
-reductions and the detailed measurement conditions are in the local results log.
+each accepted kernel has its own cumulative file in `src/fa2/`.
+[the optimization guide](optimizations.md) explains each change, why it was
+chosen, measured before/after results, and the tradeoffs. raw run conditions
+and full measurements remain in the local results log.
 
 | # | optimization | what it does |
 |---|---|---|
@@ -260,6 +325,9 @@ policy. every timed native checksum must match the validated inputs; rebuild
 an older executable if that check fails.
 
 ## detailed logs
+
+start with [the optimization guide](optimizations.md) for the before/after
+explanations, coloured result charts, and annotated profiler evidence.
 
 for each optimization's rationale, repeated timings, gflop/s, gpu sol,
 screenshots, correctness checks, tradeoffs, and keep/reject decision, see the
