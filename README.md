@@ -119,8 +119,7 @@ and coalesced k/v loads. those are starting features, not new speedup claims.
 
 see [the optimization guide](optimizations.md) for each change's explanation,
 before/after results, tradeoffs, and annotated profiler screenshots. each
-accepted kernel has its own cumulative file in `src/fa2/`. full measurement
-records remain local in `OPTIMIZATION_RESULTS.md` and `results/`.
+accepted kernel has its own cumulative file in `src/fa2/`.
 
 | # | optimization | what it does |
 |---|---|---|
