@@ -98,7 +98,7 @@ chart stays readable. the table retains every measured result.
 
 subwarp query tiling is the latest accepted fa2 implementation. these naive, fa1, and fa2
 kernels are educational implementations, separate from optimized library
-attention. the separately measured library comparison is below.
+attention.
 
 the baseline through warp all-reduce use matched backfill measurements. base-2
 softmax uses fresh alternating pairs against its preceding kernel. all headline
@@ -231,47 +231,6 @@ hashes under `results/<label>/`. timings use cuda events and exclude allocation
 and host/device copies. median, minimum, p90, and effective gflop/s are recorded.
 
 </details>
-
-### library comparison
-
-`scripts/bench_library.py` compares fa2 with pytorch's memory-efficient sdpa
-backend using fp32 inputs and tf32 disabled. it forces that backend; an
-unsupported build fails instead of falling back to math. this is an optimized
-library reference, separate from our original fa2 and from the official
-flashattention package. the installed windows build supports memory-efficient
-sdpa but does not include pytorch's flashattention backend.
-
-both implementations receive identical q/k/v values and use the seven suite
-shapes, matching warmups and timed iterations, and three alternating pairs.
-each output is checked against pytorch math sdpa before timing. reports retain
-input and binary hashes, errors, repeat medians, p90, effective gflop/s, and gpu
-telemetry. these runs use seeded normal inputs and a fresh native measurement;
-ratios do not use the historical readme timings.
-
-```powershell
-python scripts/bench_library.py --check-only --output results/library-check
-python scripts/bench_library.py --output results/library-boost
-```
-
-timing requires ac power and permission to reset both clock locks for normal
-boost. the check-only command does not change clocks. native and library calls
-run in separate processes, so this is not an interleaved single-process test.
-cuda events exclude transfers and reference calculations. native output is
-preallocated; sdpa manages its output and workspace through pytorch's allocator
-inside the call. these are gpu api timings, not isolated profiler durations.
-the verified normal-boost results use a fresh fa2 control with these inputs:
-
-| implementation | causal, ms | causal, gflop/s | non-causal, ms | non-causal, gflop/s |
-|---|---:|---:|---:|---:|
-| fa2, subwarp query tiling | 0.886 | 1212.40 | 1.623 | 1322.82 |
-| pytorch memory-efficient sdpa | 0.538 | 1994.14 | 0.791 | 2714.92 |
-
-these are medians of three run medians. the non-causal native run medians span
-10.60%, so treat boost ratios as approximate. the controlled 900/7001 mhz run
-also favors the library in all seven cases; its per-shape results and repeat
-samples are in the detailed log. use `--clock-policy fixed` to reproduce that
-policy. every timed native checksum must match the validated inputs; rebuild
-an older executable if that check fails.
 
 ## references
 
