@@ -28,6 +28,7 @@ median of three run medians, with 30 warmups and 100 timed iterations per run:
 | fa2 with online-softmax update | 7.365 | 291.60 | 3.542 | 606.29 |
 | fa2 with register tiling | 6.191 | 346.87 | 2.977 | 721.47 |
 | fa2 with causal tile skipping | 6.205 | 346.06 | 3.003 | 715.02 |
+| fa2 with async staging and double buffering | 5.816 | 369.26 | 2.760 | 778.07 |
 
 baseline and candidate runs alternate order. boost uses automatic clocks and is
 a separate comparison. each optimization's gain uses fresh paired controls from
@@ -42,11 +43,16 @@ and 20 timed iterations. values are medians of three run medians:
 |---|---:|---:|---:|---:|
 | fa2 stage 03 | 92.626 | 185.47 | 51.324 | 334.73 |
 | fa2 stage 04, causal tile skipping | 48.962 | 350.89 | 27.054 | 635.01 |
+| fa2 stage 05, async staging and double buffering | 45.745 | 375.56 | 24.845 | 691.48 |
 
 stage 04 takes 47.14% less time at fixed clocks and 47.29% under automatic
 boost. causal gflop/s counts useful triangular work. its paired non-causal
 changes are -0.07% at fixed clocks and +0.24% under boost, with overlapping
 boost run ranges; no material non-causal gain is claimed.
+
+stage 05 improves both modes: 6.31% less non-causal time at fixed clocks and
+7.85% under boost; causal gains are 6.57% and 7.91%. these use fresh paired
+stage 04 controls.
 
 ## optimizations
 
@@ -77,6 +83,8 @@ the previous stage, so they can differ from ratios of the rounded results above.
 | 02 | online-softmax simplification | use the updated running maximum directly and remove a separate tile rescale | non-causal n=512 | 0.51% | 1.12% |
 | 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | non-causal n=512 | 15.85% | 16.52% |
 | 04 | causal tile skipping | skip fully future k/v tiles before loading or computing them | causal n=2048 | 47.14% | 47.29% |
+| 05 | async k/v staging and double buffering | use 16-byte async copies; two buffers for d=32/64, one for d=128 | non-causal n=512 | 6.31% | 7.85% |
+| 05 | same kernel with causal masking | preserve stage 04 tile skipping while changing k/v staging | causal n=2048 | 6.57% | 7.91% |
 
 s in registers belongs to stage 01. the original source arrays generated local
 loads/stores; these disappear in the captured d=64 case. registers per thread
@@ -92,6 +100,11 @@ register tiling halves measured shared-load instructions from 33.55 million to
 causal tile skipping reduces measured shared-load instructions by 49.22% in
 the causal n=2048 profile. register counts and local-memory traffic are unchanged.
 
+async staging reduces d=64 global-load requests from 2.13 million to 0.56
+million with the same logical k/v bytes. d=64 keeps 128 registers and zero
+local traffic. d=128 uses one buffer after two buffers regressed; its 24-byte
+spill frame is retained because the full-suite guard improves by 8.76%.
+
 accepted stages pass cpu-reference and pytorch checks, boundary cases, and
 sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
@@ -99,14 +112,12 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
 | change | purpose and status |
 |---|---|
-| double buffering | overlap the next k/v load with current computation; planned experiment with extra shared-memory and synchronization costs |
 | tensor cores using wmma/mma | accelerate both matrix products; separate fp16/bf16 or tf32 accuracy and performance baseline required |
-| vectorized loads | reduce load instruction count if the profile supports it |
 | shared-memory layout changes | address measured bank conflicts or access inefficiencies if present |
-| async copies | test global-to-shared copies if load latency or copy instructions warrant it; may be used with double buffering |
 | handwritten ptx | address a specific generated-code problem if one is identified |
 
-all planned gains are unmeasured. stage 04 is the latest accepted kernel.
+k/v vectorized async copies and double buffering are included in stage 05.
+remaining planned gains are unmeasured; stage 05 is the latest accepted kernel.
 
 ## build and test
 
@@ -128,7 +139,7 @@ for shared-memory races.
 ## fa2 stages
 
 each file is a complete kernel based on the previous accepted stage. earlier
-stages remain available for comparisons; the default build uses stage 04.
+stages remain available for comparisons; the default build uses stage 05.
 
 | stage | kernel file | added change |
 |---|---|---|
@@ -137,6 +148,7 @@ stages remain available for comparisons; the default build uses stage 04.
 | 02 | `src/fa2/02_online_softmax.cu` | stage 01 plus the softmax update |
 | 03 | `src/fa2/03_register_tiling.cu` | stage 02 plus two query rows per warp |
 | 04 | `src/fa2/04_causal_tile_skipping.cu` | stage 03 plus skipping fully future causal tiles |
+| 05 | `src/fa2/05_double_buffering.cu` | stage 04 plus async k/v staging with per-dimension buffer counts |
 
 build a stage in its own directory, then use the same tests and run options:
 
@@ -153,7 +165,7 @@ selection changes no kernel arithmetic, allocations, or synchronization.
 
 the controlled benchmark script also accepts `-Fa2Stage`, for example
 `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1 registers -Fa2Stage 01_register_residency`.
-it records the stage with each run. omitting the option selects stage 04.
+it records the stage with each run. omitting the option selects stage 05.
 
 ## benchmark
 
