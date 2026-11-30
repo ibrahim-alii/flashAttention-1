@@ -36,40 +36,60 @@ implementations, not optimized library baselines.
 
 ## optimizations
 
-| change | what it does | result |
-|---|---|---|
-| multi-head parallelism | run batch, heads, and query tiles across the grid | present in the original baseline |
-| warp partitioning | give each warp independent query rows with shared k/v tiles | present in the original baseline; extended by stage 03 |
-| register residency and compile-time specialization, including s in registers | keep score tiles and other fragments in registers through specialization and unrolled indexing | accepted; 38.0% less time at 900 mhz, 57.9% under boost versus original fa2 |
-| online-softmax update | use the updated running maximum directly, removing a separate tile rescale while preserving masked-tile handling | accepted; 0.51% less time at 900 mhz, 1.12% under boost versus register residency |
-| 2d register tiling | reuse key/value loads across two query rows per warp | accepted; 15.85% less time at 900 mhz, 16.52% under boost versus the softmax update |
-| causal tile skipping | skip fully future tiles before loading k/v or computing scores | planned; causal workloads only; gain unmeasured |
-| double buffering | overlap the next k/v tile load with computation on the current tile | planned experiment; extra shared memory and synchronization; gain unmeasured |
+### already in the original baseline
 
-register residency removes local loads/stores in the captured d=64 case.
-registers per thread rise from 56 to 80 and achieved occupancy falls from 65.84%
-to 49.28%; latency still improves. the fixed-clock medians span 0.097%. all four
-test targets, 54 boundary cases, and four sanitizer tools pass; leak checks report
-zero bytes leaked.
+| feature | what it does |
+|---|---|
+| fused, tiled attention | avoid storing full n by n score and probability matrices in global memory |
+| online softmax | maintain the running maximum and sum across tiles |
+| final-only normalization | divide accumulated output by the final sum once |
+| multi-head parallelism | run batch and heads across the grid |
+| query-block parallelism | split each head across independent query tiles |
+| warp partitioning | give warps separate query rows while sharing k/v tiles |
+| coalesced k/v loads | load adjacent elements cooperatively into shared memory |
 
-the softmax update is a small gain. its paired fixed-clock baseline is 7.403 ms;
-the updated version is 7.365 ms. d=64 regression cases improve, while the d=128
-row is 0.2% slower in the full suite. it passes all four test targets, including
-51 pytorch comparisons, plus 54 boundary cases and all four sanitizer tools.
-a lane-sharing softmax trial was slower and was not retained.
+these features were present before stage 01; no isolated speedup is claimed for
+each one. the design follows section 3 of the
+[fa2 paper](https://tridao.me/publications/flash2/flash2.pdf).
 
-register tiling uses two query rows per warp and eight warps per block. measured
-shared-load instructions halve from 33.55 million to 16.78 million. registers per
-thread rise from 79 to 128 and occupancy falls from 49.29% to 32.96%; all six
-regression timings improve. correctness, boundary, sanitizer, and leak checks pass.
+### accepted changes
 
-s in registers is part of stage 01, not an additional measured speedup.
-the original baseline used source arrays that generated local-memory traffic.
+all stages are cumulative. time reductions use fresh paired measurements against
+the previous stage, so they can differ from ratios of the rounded results above.
 
-the original fa2 baseline already has tiled online softmax, final-only
-normalization, parallel query blocks, and sliced-q warp ownership. the design
-follows section 3 of the [fa2 paper](https://tridao.me/publications/flash2/flash2.pdf).
-tensor-core acceleration requires a separate precision baseline.
+| stage | change | what it does | less time at 900 mhz | less time under boost |
+|---|---|---|---:|---:|
+| 01 | register residency and compile-time specialization | keep s and other fragments in registers with constant indexing and unrolling | 38.0% | 57.9% |
+| 02 | online-softmax simplification | use the updated running maximum directly and remove a separate tile rescale | 0.51% | 1.12% |
+| 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | 15.85% | 16.52% |
+
+s in registers belongs to stage 01. the original source arrays generated local
+loads/stores; these disappear in the captured d=64 case. registers per thread
+rise from 56 to 80 and occupancy falls from 65.84% to 49.28%; latency improves.
+
+the softmax update gives a small gain on the headline case. its d=128 regression
+case is 0.2% slower. a separate lane-owned softmax trial was slower and rejected.
+
+register tiling halves measured shared-load instructions from 33.55 million to
+16.78 million. registers rise from 79 to 128 and occupancy falls from 49.29% to
+32.96%; all six regression timings improve.
+
+accepted stages pass cpu-reference and pytorch checks, boundary cases, and
+sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
+
+### planned experiments
+
+| change | purpose and status |
+|---|---|
+| causal tile skipping | skip fully future tiles before k/v loads and dot products; planned for causal workloads only |
+| double buffering | overlap the next k/v load with current computation; planned experiment with extra shared-memory and synchronization costs |
+| tensor cores using wmma/mma | accelerate both matrix products; separate fp16/bf16 or tf32 accuracy and performance baseline required |
+| vectorized loads | reduce load instruction count if the profile supports it |
+| shared-memory layout changes | address measured bank conflicts or access inefficiencies if present |
+| async copies | test global-to-shared copies if load latency or copy instructions warrant it; may be used with double buffering |
+| handwritten ptx | address a specific generated-code problem if one is identified |
+
+all planned gains are unmeasured. stage 03 remains the latest accepted kernel.
 
 ## build and test
 
