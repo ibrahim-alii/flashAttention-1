@@ -11,8 +11,7 @@
   <a href="#the-flash-attention-formula">the math</a> &middot;
   <a href="#results">results</a> &middot;
   <a href="#optimizations">optimizations</a> &middot;
-  <a href="#build-and-test">getting started</a> &middot;
-  <a href="#detailed-logs">detailed logs</a>
+  <a href="#build-and-test">getting started</a>
 </p>
 
 ## what is flash attention
@@ -118,7 +117,10 @@ the original fa2 baseline already had fused tiling, online softmax, final-only
 normalization, batch/head and query-block parallelism, sliced-q warp ownership,
 and coalesced k/v loads. those are starting features, not new speedup claims.
 
-each accepted kernel has its own cumulative file in `src/fa2/`.
+see [the optimization guide](optimizations.md) for each change's explanation,
+before/after results, tradeoffs, and annotated profiler screenshots. each
+accepted kernel has its own cumulative file in `src/fa2/`. full measurement
+records remain local in `OPTIMIZATION_RESULTS.md` and `results/`.
 
 | # | optimization | what it does |
 |---|---|---|
@@ -270,17 +272,6 @@ also favors the library in all seven cases; its per-shape results and repeat
 samples are in the detailed log. use `--clock-policy fixed` to reproduce that
 policy. every timed native checksum must match the validated inputs; rebuild
 an older executable if that check fails.
-
-## detailed logs
-
-start with [the optimization guide](optimizations.md) for the before/after
-explanations, coloured result charts, and annotated profiler screenshots.
-
-for each optimization's rationale, repeated timings, gflop/s, gpu sol,
-screenshots, correctness checks, tradeoffs, and keep/reject decision, see the
-local `OPTIMIZATION_RESULTS.md` file. raw measurements are under `results/`. the log
-and raw artifacts stay local and are ignored by git; this readme contains the
-public summary.
 
 ## references
 
