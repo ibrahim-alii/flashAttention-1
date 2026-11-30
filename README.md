@@ -16,49 +16,50 @@ precision are outside the current scope.
 
 ## results
 
-rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64, non-causal. each value is the
-median of three run medians, with 30 warmups and 100 timed iterations per run:
+rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64 for both modes. each value is the
+median of three run medians, with 30 warmups and 100 timed iterations per run.
+fixed runs lock core/memory to 900/7001 mhz; boost uses automatic clocks.
+
+### non-causal
 
 | implementation | 900 mhz, ms | 900 mhz, gflop/s | boost, ms | boost, gflop/s |
 |---|---:|---:|---:|---:|
-| naive | 14.525 | 147.84 | 6.807 | 315.50 |
-| fa1 | 71.524 | 30.02 | 33.738 | 63.65 |
-| original fa2 | 11.951 | 179.69 | 8.505 | 252.49 |
-| fa2 with register residency | 7.406 | 289.96 | 3.582 | 599.56 |
-| fa2 with online-softmax update | 7.365 | 291.60 | 3.542 | 606.29 |
-| fa2 with register tiling | 6.191 | 346.87 | 2.977 | 721.47 |
-| fa2 with causal tile skipping | 6.205 | 346.06 | 3.003 | 715.02 |
-| fa2 with async staging and double buffering | 5.816 | 369.26 | 2.760 | 778.07 |
-| fa2 with warp all-reduce | 5.218 | 411.53 | 2.489 | 862.89 |
+| naive | 14.546 | 147.64 | 6.857 | 313.19 |
+| fa1 | 71.435 | 30.06 | 33.979 | 63.20 |
+| original fa2, stage 00 | 11.784 | 182.24 | 8.530 | 251.74 |
+| register residency, stage 01 | 7.426 | 289.18 | 3.616 | 593.87 |
+| online-softmax update, stage 02 | 7.374 | 291.21 | 3.587 | 598.67 |
+| register tiling, stage 03 | 6.216 | 345.47 | 3.006 | 714.29 |
+| causal tile skipping, stage 04 | 6.213 | 345.67 | 3.005 | 714.55 |
+| async staging and double buffering, stage 05 | 5.824 | 368.73 | 2.774 | 774.15 |
+| warp all-reduce, stage 06 | 5.226 | 410.92 | 2.500 | 858.96 |
 
-baseline and candidate runs alternate order. boost uses automatic clocks and is
-a separate comparison. each optimization's gain uses fresh paired controls from
-the previous accepted version. effective gflop/s counts the two matrix products and
-divides by total kernel time, including softmax and reductions. these are scalar
-implementations, not optimized library baselines.
-
-causal results use the same fp32 b=4 h=8 d=64, with n=2048, 10 warmups,
-and 20 timed iterations. values are medians of three run medians:
+### causal
 
 | implementation | 900 mhz, ms | 900 mhz, gflop/s | boost, ms | boost, gflop/s |
 |---|---:|---:|---:|---:|
-| fa2 stage 03 | 92.626 | 185.47 | 51.324 | 334.73 |
-| fa2 stage 04, causal tile skipping | 48.962 | 350.89 | 27.054 | 635.01 |
-| fa2 stage 05, async staging and double buffering | 45.745 | 375.56 | 24.845 | 691.48 |
-| fa2 stage 06, warp all-reduce | 41.034 | 418.67 | 22.474 | 764.44 |
+| naive | 8.971 | 119.69 | 4.229 | 253.90 |
+| fa1 | 36.693 | 29.26 | 17.461 | 61.49 |
+| original fa2, stage 00 | 11.463 | 93.67 | 8.023 | 133.84 |
+| register residency, stage 01 | 7.299 | 147.11 | 3.511 | 305.80 |
+| online-softmax update, stage 02 | 7.268 | 147.73 | 3.524 | 304.70 |
+| register tiling, stage 03 | 6.014 | 178.54 | 2.888 | 371.77 |
+| causal tile skipping, stage 04 | 3.364 | 319.15 | 1.603 | 669.82 |
+| async staging and double buffering, stage 05 | 3.157 | 340.07 | 1.472 | 729.25 |
+| warp all-reduce, stage 06 | 2.828 | 379.64 | 1.332 | 806.09 |
 
-stage 04 takes 47.14% less time at fixed clocks and 47.29% under automatic
-boost. causal gflop/s counts useful triangular work. its paired non-causal
-changes are -0.07% at fixed clocks and +0.24% under boost, with overlapping
-boost run ranges; no material non-causal gain is claimed.
+each stage has three repeats, reversing stage order in the second pass. all
+runs interleave the three kernels, with the same counts per kernel. reductions
+compare adjacent stages; the naive/fa1 table rows use the stage 06 runs. these
+are scalar implementations, not optimized library baselines.
 
-stage 05 improves both modes: 6.31% less non-causal time at fixed clocks and
-7.85% under boost; causal gains are 6.57% and 7.91%. these use fresh paired
-stage 04 controls.
+effective gflop/s divides the two matrix-product operation counts by total
+kernel time, including softmax and reductions. causal uses half the dense count.
+causal masking does not guarantee less time: stages 00-03 still process future
+tiles; stage 04 starts skipping them.
 
-stage 06 removes one broadcast per score using a butterfly warp all-reduce.
-non-causal time falls 10.30% at fixed clocks and 10.17% under boost;
-causal time falls 10.28% and 9.47%, against fresh stage 05 controls.
+n=2048 causal remains a regression guard at 10 warmups and 20 timed iterations.
+its earlier results retain that shape and are separate from these headlines.
 
 ## optimizations
 
@@ -80,40 +81,43 @@ each one. the design follows section 3 of the
 
 ### accepted changes
 
-all stages are cumulative. time reductions use fresh paired measurements against
-the previous stage, so they can differ from ratios of the rounded results above.
+all stages are cumulative. reductions can differ from ratios of rounded table values.
 
-| stage | change | what it does | measured workload | less time at 900 mhz | less time under boost |
-|---|---|---|---|---:|---:|
-| 01 | register residency and compile-time specialization | keep s and other fragments in registers with constant indexing and unrolling | non-causal n=512 | 38.0% | 57.9% |
-| 02 | online-softmax simplification | use the updated running maximum directly and remove a separate tile rescale | non-causal n=512 | 0.51% | 1.12% |
-| 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | non-causal n=512 | 15.85% | 16.52% |
-| 04 | causal tile skipping | skip fully future k/v tiles before loading or computing them | causal n=2048 | 47.14% | 47.29% |
-| 05 | async k/v staging and double buffering | use 16-byte async copies; two buffers for d=32/64, one for d=128 | non-causal n=512 | 6.31% | 7.85% |
-| 05 | same kernel with causal masking | preserve stage 04 tile skipping while changing k/v staging | causal n=2048 | 6.57% | 7.91% |
-| 06 | warp all-reduce | replace reduction plus broadcast with a five-step butterfly sum | non-causal n=512 | 10.30% | 10.17% |
-| 06 | warp all-reduce | replace reduction plus broadcast with a five-step butterfly sum | causal n=2048 | 10.28% | 9.47% |
+each timing cell below shows non-causal / causal percentage reductions at n=512.
+negative values mean more time; small differences can be run noise. no material
+non-causal gain is claimed for tile skipping. the original
+acceptance measurements and profiles remain in the local results log.
+
+| stage | change | what it does | less time at 900 mhz | less time under boost |
+|---|---|---|---:|---:|
+| 01 | register residency and compile-time specialization | keep s and other fragments in registers with constant indexing and unrolling | 36.98% / 36.33% | 57.61% / 56.23% |
+| 02 | online-softmax simplification | use the updated running maximum and remove a separate tile rescale | 0.70% / 0.42% | 0.80% / -0.36% |
+| 03 | 2d register tiling and block-size tuning | reuse k/v reads across two query rows per warp, with eight warps per block | 15.71% / 17.26% | 16.19% / 18.04% |
+| 04 | causal tile skipping | skip fully future k/v tiles before loading or computing them | 0.06% / 44.06% | 0.04% / 44.50% |
+| 05 | async k/v staging and double buffering | use 16-byte async copies; two buffers for d=32/64, one for d=128 | 6.26% / 6.15% | 7.70% / 8.15% |
+| 06 | warp all-reduce | replace reduction plus broadcast with a five-step butterfly sum | 10.27% / 10.42% | 9.87% / 9.53% |
 
 s in registers belongs to stage 01. the original source arrays generated local
 loads/stores; these disappear in the captured d=64 case. registers per thread
 rise from 56 to 80 and occupancy falls from 65.84% to 49.28%; latency improves.
 
-the softmax update gives a small gain on the headline case. its d=128 regression
-case is 0.2% slower. a separate lane-owned softmax trial was slower and rejected.
+the softmax update gives a small non-causal gain. matched causal boost is 0.36%
+slower, with overlapping repeat ranges. its original d=128 guard was 0.2% slower.
+a separate lane-owned softmax trial was slower and rejected.
 
 register tiling halves measured shared-load instructions from 33.55 million to
 16.78 million. registers rise from 79 to 128 and occupancy falls from 49.29% to
 32.96%; all six regression timings improve.
 
-causal tile skipping reduces measured shared-load instructions by 49.22% in
-the causal n=2048 profile. register counts and local-memory traffic are unchanged.
+causal tile skipping reduces shared-load instructions by 46.88% at n=512 and
+49.22% in the earlier n=2048 profile. registers and local traffic are unchanged.
 
 async staging reduces d=64 global-load requests from 2.13 million to 0.56
 million with the same logical k/v bytes. d=64 keeps 128 registers and zero
 local traffic. d=128 uses one buffer after two buffers regressed; its 24-byte
 spill frame is retained because the full-suite guard improves by 8.76%.
 
-warp all-reduce reduces headline shuffle instructions from 50.33 million to
+warp all-reduce reduces non-causal shuffle instructions from 50.33 million to
 41.94 million, with the same fp32 precision, warp ownership, and shared loads.
 register counts and compiler spill frames stay unchanged; d=128 retains its
 24-byte spill frame and improves in the regression suite.
@@ -174,7 +178,8 @@ build/stages/01/Release/flashattn.exe --variant flash_v2 --B 4 --H 8 --N 512 --d
 ```
 
 `flash_v2` runs the selected stage. configure and program output name the stage;
-naive attention, fa1, and the six-case benchmark suite stay the same. stage
+naive attention and fa1 stay the same. the suite has seven shapes and 21 rows;
+comparisons require a complete matching suite. stage
 selection changes no kernel arithmetic, allocations, or synchronization.
 
 the controlled benchmark script also accepts `-Fa2Stage`, for example
@@ -183,9 +188,10 @@ it records the stage with each run. omitting the option selects stage 06.
 
 ## benchmark
 
-the headline case is fp32, b=4, h=8, n=512, d=64, non-causal, with 30 warmups
-and 100 timed iterations. the full suite includes other lengths, causal
-attention, and d=128 as regression checks.
+both headline cases use fp32, b=4, h=8, n=512, d=64, with 30 warmups and
+100 timed iterations. the full suite adds larger non-causal lengths, n=2048
+causal, and d=128 as regression checks. earlier 18-row runs do not satisfy
+the updated 21-row suite; use a fresh full-suite baseline for new comparisons.
 
 run the suite from administrator developer powershell:
 

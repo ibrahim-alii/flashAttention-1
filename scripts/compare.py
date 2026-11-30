@@ -17,6 +17,7 @@ ENVIRONMENT_FIELDS = {
 # Match src/main.cu; validate the emitted rows so a suite change requires a new baseline.
 SUITE = (
     (4, 8, 512, 64, False, 30, 100),
+    (4, 8, 512, 64, True, 30, 100),
     (4, 8, 1024, 64, False, 20, 50),
     (4, 8, 2048, 64, False, 10, 20),
     (4, 8, 4096, 64, False, 5, 10),
@@ -53,7 +54,7 @@ def validate_suite(rows: list[dict[str, str]], label: str) -> dict[tuple[str, ..
         for kernel in ("naive", "flash_v1", "flash_v2") for case in SUITE
     }
     if set(picked) != set(expected):
-        sys.exit(f"REFUSING TO COMPARE: {label!r} must contain exactly the fixed 18 cases")
+        sys.exit(f"REFUSING TO COMPARE: {label!r} must contain exactly the fixed {len(expected)} cases")
     for key, row in picked.items():
         if (int(row["warmup_iters"]), int(row["benchmark_iters"])) != expected[key]:
             sys.exit(f"REFUSING TO COMPARE: iteration counts differ for {describe(key)}")
@@ -69,6 +70,18 @@ def validate_suite(rows: list[dict[str, str]], label: str) -> dict[tuple[str, ..
 def describe(key: tuple[str, ...]) -> str:
     kernel, b, h, n, d, causal, _ = key
     return f"{kernel:8s} B={b} H={h} N={n:5s} d={d:3s}{' causal' if causal == '1' else ''}"
+
+
+def load_gpu_samples(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        samples = list(csv.DictReader(handle, skipinitialspace=True))
+    fields = ("clocks.current.sm [MHz]", "clocks.current.memory [MHz]", "utilization.gpu [%]")
+    # stopping the sampler can interrupt its final csv row.
+    if samples and any(not samples[-1].get(field) for field in fields):
+        samples.pop()
+    if any(not sample.get(field) for sample in samples for field in fields):
+        sys.exit(f"REFUSING TO COMPARE: incomplete telemetry inside {path}")
+    return samples
 
 
 def compare_environments(csv_path: Path, old_label: str, new_label: str) -> None:
@@ -89,9 +102,8 @@ def compare_environments(csv_path: Path, old_label: str, new_label: str) -> None
         telemetry = directory / "gpu-samples.csv"
         if not telemetry.is_file():
             sys.exit(f"REFUSING TO COMPARE: missing telemetry for {label!r}")
-        with telemetry.open(newline="", encoding="utf-8-sig") as handle:
-            active = [row for row in csv.DictReader(handle, skipinitialspace=True)
-                      if int(row["utilization.gpu [%]"].split()[0]) >= 90]
+        active = [row for row in load_gpu_samples(telemetry)
+                  if int(row["utilization.gpu [%]"].split()[0]) >= 90]
         if not active:
             sys.exit(f"REFUSING TO COMPARE: no active GPU samples for {label!r}")
         target = environment["sm_clock_mhz"]
@@ -127,9 +139,9 @@ def main() -> int:
             print(label)
         return 0
     if len(args) == 2 and args[0] == "--validate":
-        validate_suite(rows, args[1])
+        picked = validate_suite(rows, args[1])
         compare_environments(csv_path, args[1], args[1])
-        print(f"Validated {args[1]}: all 18 fixed-suite rows and recorded clock/environment checks")
+        print(f"Validated {args[1]}: all {len(picked)} fixed-suite rows and recorded clock/environment checks")
         return 0
     if len(args) != 2:
         sys.exit("usage: compare.py <old-label> <new-label> [--csv PATH]")

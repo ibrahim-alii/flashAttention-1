@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from compare import ENVIRONMENT_FIELDS, KEY_FIELDS, SUITE, compare_environments, validate_suite
+from compare import ENVIRONMENT_FIELDS, KEY_FIELDS, SUITE, compare_environments, load_gpu_samples, validate_suite
 
 
 class BenchmarkContract(unittest.TestCase):
@@ -22,7 +22,23 @@ class BenchmarkContract(unittest.TestCase):
                 self.rows.append(row)
 
     def test_complete_suite(self):
-        self.assertEqual(len(validate_suite(self.rows, "test")), 18)
+        self.assertEqual(len(validate_suite(self.rows, "test")), 21)
+
+    def test_matching_headlines_and_causal_guard(self):
+        for causal in (False, True):
+            self.assertIn((4, 8, 512, 64, causal, 30, 100), SUITE)
+        self.assertIn((4, 8, 2048, 64, True, 10, 20), SUITE)
+
+    def test_sampler_may_stop_during_its_final_row(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "gpu-samples.csv"
+            header = "clocks.current.sm [MHz],clocks.current.memory [MHz],utilization.gpu [%]\n"
+            complete = "900 MHz,7001 MHz,100 %\n"
+            path.write_text(header + complete + "900 MHz,7001 MHz")
+            self.assertEqual(len(load_gpu_samples(path)), 1)
+            path.write_text(header + "900 MHz,7001 MHz\n" + complete)
+            with self.assertRaises(SystemExit):
+                load_gpu_samples(path)
 
     def test_recorder_uses_heading_compact_table_and_picture(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -44,7 +60,7 @@ class BenchmarkContract(unittest.TestCase):
             text = log.read_text(encoding="utf-8")
             self.assertIn("## constant array indexing", text)
             self.assertNotIn("## test", text)
-            self.assertEqual(text.count("| n="), 6)
+            self.assertEqual(text.count("| n="), 7)
             self.assertIn("![profile evidence](<nsight proof.svg>)", text)
             picture.unlink()
             result = subprocess.run(command, capture_output=True)
@@ -52,7 +68,8 @@ class BenchmarkContract(unittest.TestCase):
             self.assertEqual(log.read_text(encoding="utf-8"), text)
 
     def test_missing_or_duplicate_case(self):
-        for rows in (self.rows[:-1], self.rows + [self.rows[0]]):
+        legacy = [r for r in self.rows if (r["N"], r["causal"]) != ("512", "1")]
+        for rows in (self.rows[:-1], self.rows + [self.rows[0]], legacy):
             with self.subTest(count=len(rows)), self.assertRaises(SystemExit):
                 validate_suite(rows, "test")
 

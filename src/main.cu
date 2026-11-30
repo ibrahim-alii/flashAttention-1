@@ -289,7 +289,8 @@ static bool run_benchmark(const AttnShape& s, const BenchOptions& opt, const Run
 
 struct SuiteEntry { AttnShape shape; int iters; int warmup; };
 static const SuiteEntry kSuite[] = {
-    {{4, 8,  512,  64, false}, 100, 30}, {{4, 8, 1024,  64, false}, 50, 20},
+    {{4, 8,  512,  64, false}, 100, 30}, {{4, 8,  512,  64, true }, 100, 30},
+    {{4, 8, 1024,  64, false},  50, 20},
     {{4, 8, 2048,  64, false},  20, 10}, {{4, 8, 4096,  64, false}, 10, 5},
     {{4, 8, 2048,  64, true },  20, 10}, {{4, 8, 1024, 128, false}, 20, 10},
 };
