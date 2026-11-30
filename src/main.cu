@@ -229,8 +229,9 @@ static bool append_csv_row(const BenchOptions& opt, const RunEnv& env,
     if (!f) return false;
     if (!exists) fprintf(f, "%s\n", CSV_HEADER);
     const double gflops = s.flops() / 1e9 / (variant.stats.median_ms / 1000.0);
-    fprintf(f, "%s,%d,%d,%d,%d,%d,fp32,%d,%d,%.5f,%.5f,%.5f,%.2f,NA,NA,%.6e,\"%s\",%s,%s,%s\n",
+    fprintf(f, "%s,%d,%d,%d,%d,%d,%s,%d,%d,%.5f,%.5f,%.5f,%.2f,NA,NA,%.6e,\"%s\",%s,%s,%s\n",
             variant_name(variant.variant), s.B, s.H, s.N, s.d, (int)s.causal,
+            variant.variant == Variant::flash_v2 ? FA2_MATH : "fp32",
             opt.warmup_iters, opt.iters, variant.stats.median_ms, variant.stats.min_ms,
             variant.stats.p90_ms, gflops, variant.checksum, env.gpu.c_str(), env.cuda.c_str(),
             env.git_commit.c_str(), opt.label);
@@ -385,6 +386,7 @@ int main(int argc, char** argv) {
     printf("device: %s  sm_%d%d  CUDA %s  git %s\n", prop.name, prop.major, prop.minor,
            env.cuda.c_str(), env.git_commit.c_str());
     printf("fa2 stage: %s\n", FA2_STAGE);
+    printf("fa2 math: %s\n", FA2_MATH);
     bool ok = true;
     if (!skip_check) {
         const TimeStats stats = summarize({10, 1, 9, 2, 8, 3, 7, 4, 6, 5});

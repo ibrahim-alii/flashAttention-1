@@ -24,6 +24,13 @@ class BenchmarkContract(unittest.TestCase):
     def test_complete_suite(self):
         self.assertEqual(len(validate_suite(self.rows, "test")), 21)
 
+    def test_tensor_math_cannot_be_labeled_scalar_fp32(self):
+        for row in self.rows:
+            if row['kernel'] == 'flash_v2':
+                row['dtype'] = 'fp32_tf32x3_qk'
+        with self.assertRaises(SystemExit):
+            validate_suite(self.rows, 'test')
+
     def test_matching_headlines_and_causal_guard(self):
         for causal in (False, True):
             self.assertIn((4, 8, 512, 64, causal, 30, 100), SUITE)

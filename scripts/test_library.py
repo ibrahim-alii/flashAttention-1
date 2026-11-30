@@ -77,10 +77,12 @@ class LibraryContract(unittest.TestCase):
             for value in (0.0, 1.0):
                 write_tensor(root / 'V.bin', tensor + value)
                 output = root / f'{int(value)}.csv'
-                subprocess.run(command + ['--csv', str(output)], check=True, capture_output=True)
+                completed = subprocess.run(command + ['--csv', str(output)], check=True, capture_output=True, text=True)
                 with output.open(newline='') as handle:
                     row, = list(csv.DictReader(handle))
                 self.assertEqual(float(row['checksum']), value * sum(range(1, 17*32 + 1)))
+                expected_math = 'fp32_tf32x3_qk' if 'fa2 stage: 09_tensor_cores' in completed.stdout else 'fp32'
+                self.assertEqual(row['dtype'], expected_math)
             with (root / 'V.bin').open('ab') as handle:
                 handle.write(b'extra')
             failed = subprocess.run(command, capture_output=True, text=True)

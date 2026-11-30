@@ -11,8 +11,8 @@ implementations of naive attention, flashattention-1, and flashattention-2.
 - `src/main.cu`: correctness checks, timing, and csv output.
 
 fa2 supports head dimensions 32, 64, and 128. the kernels support causal masking
-and partial tiles. backward attention, dropout, attention bias, and mixed
-precision are outside the current scope.
+and partial tiles. backward attention, dropout, attention bias, and fp16/bf16
+interfaces are outside the current scope.
 
 ## results
 
@@ -147,12 +147,35 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
 | change | purpose and status |
 |---|---|
-| tensor cores using wmma/mma | accelerate both matrix products; separate fp16/bf16 or tf32 accuracy and performance baseline required |
+| tensor cores using wmma/mma | stage 09 qk prototype; output product remains scalar; performance and acceptance pending |
 | shared-memory layout changes | address measured bank conflicts or access inefficiencies if present |
 | further ptx | address another measured generated-code cost if identified |
 
 k/v vectorized async copies and double buffering are included in stage 05.
 remaining planned gains are unmeasured; stage 08 is the latest accepted kernel.
+
+### tensor-core experiment
+
+stage 09 moves `qkᵀ` to wmma tensor cores. three tf32 products combine high and
+low input parts with fp32 accumulation; softmax and `p·v` remain fp32. it must
+pass the existing fp32 error limits, plus cancellation and exponent edge cases.
+subnormal or overflowing tf32 fragments use scalar qk for that score tile.
+
+this changes query ownership and puts a score tile in shared memory for the
+wmma handoff. it retains online softmax, causal tile skipping, and async k/v
+staging with the earlier per-dimension buffer counts. it still avoids full
+n by n score/probability matrices. d=128 requests 52 kib of shared memory.
+
+the csv math profile is `fp32_tf32x3_qk`; the fixed fp32 comparison script rejects
+mixing these rows with scalar fp32 rows. library reports retain the native math
+profile separately from the fp32 input dtype. tensor-core performance and
+acceptance are pending ac-powered measurements. stage 08 remains the default.
+
+```powershell
+cmake --preset default -B build/tensor -DFA2_STAGE=09_tensor_cores
+cmake --build build/tensor --config Release
+ctest --test-dir build/tensor -C Release --output-on-failure
+```
 
 ## build and test
 
@@ -187,6 +210,7 @@ stages remain available for comparisons; the default build uses stage 08.
 | 06 | `src/fa2/06_warp_all_reduce.cu` | stage 05 plus butterfly reduction without a separate broadcast |
 | 07 | `src/fa2/07_base2_softmax.cu` | stage 06 plus base-2 softmax with subnormal support |
 | 08 | `src/fa2/08_subwarp_tiling.cu` | stage 07 plus 16-lane query groups and 32 query rows per block |
+| 09, experimental | `src/fa2/09_tensor_cores.cu` | tensor-core qk with tf32 decomposition; fp32 softmax and output product |
 
 build a stage in its own directory, then use the same tests and run options:
 

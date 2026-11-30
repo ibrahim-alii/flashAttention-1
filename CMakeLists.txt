@@ -10,7 +10,7 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 set(FA2_STAGE "08_subwarp_tiling" CACHE STRING "Cumulative fa2 implementation")
-set(FA2_STAGES 00_baseline 01_register_residency 02_online_softmax 03_register_tiling 04_causal_tile_skipping 05_double_buffering 06_warp_all_reduce 07_base2_softmax 08_subwarp_tiling)
+set(FA2_STAGES 00_baseline 01_register_residency 02_online_softmax 03_register_tiling 04_causal_tile_skipping 05_double_buffering 06_warp_all_reduce 07_base2_softmax 08_subwarp_tiling 09_tensor_cores)
 set_property(CACHE FA2_STAGE PROPERTY STRINGS ${FA2_STAGES})
 if(NOT FA2_STAGE IN_LIST FA2_STAGES)
   message(FATAL_ERROR "Unknown FA2_STAGE '${FA2_STAGE}'; choose one of: ${FA2_STAGES}")
@@ -25,6 +25,11 @@ add_executable(flashattn
 )
 
 target_compile_definitions(flashattn PRIVATE FA2_STAGE="${FA2_STAGE}")
+if(FA2_STAGE STREQUAL "09_tensor_cores")
+  target_compile_definitions(flashattn PRIVATE FA2_MATH="fp32_tf32x3_qk")
+else()
+  target_compile_definitions(flashattn PRIVATE FA2_MATH="fp32")
+endif()
 
 target_compile_options(flashattn PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --ptxas-options=-v>
@@ -121,6 +126,11 @@ add_test(NAME pytorch_correctness
 add_test(NAME library_contract
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_library.py
                  --binary $<TARGET_FILE:flashattn>)
+if(FA2_STAGE STREQUAL "09_tensor_cores")
+  add_test(NAME tensor_accuracy
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_tensor_accuracy.py
+                   --binary $<TARGET_FILE:flashattn>)
+endif()
 
 find_program(COMPUTE_SANITIZER_EXECUTABLE compute-sanitizer
              HINTS "${CUDAToolkit_BIN_DIR}/../compute-sanitizer")

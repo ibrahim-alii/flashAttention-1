@@ -148,6 +148,7 @@ def run(args):
                                 with csv_path.open(encoding='utf-8', newline='') as handle:
                                     row, = list(csv.DictReader(handle))
                                 pair['native'] = {name: float(row[name]) for name in ('median_ms', 'min_ms', 'p90_ms')}
+                                case['native_math_profile'] = row['dtype']
                             require_ac_power()
                         case['repeats'].append(pair)
                     for implementation in ('native', 'library'):
