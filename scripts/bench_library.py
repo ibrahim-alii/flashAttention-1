@@ -54,6 +54,13 @@ def summarize(samples):
                 p90_ms=values[math.ceil(.9 * len(values)) - 1])
 
 
+def check_native_row(row, expected_checksum):
+    actual = float(row['checksum'])
+    if not math.isclose(actual, expected_checksum, rel_tol=1e-5, abs_tol=1e-3):
+        raise RuntimeError('native benchmark did not use the validated inputs; rebuild the executable')
+    return {name: float(row[name]) for name in ('median_ms', 'min_ms', 'p90_ms')}
+
+
 def time_library(q, k, v, causal, warmup, iterations):
     with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
         for _ in range(warmup):
@@ -80,11 +87,13 @@ def run(args):
     if not torch.cuda.is_available():
         raise RuntimeError('cuda-enabled pytorch is required')
     args.output.mkdir(parents=True, exist_ok=False)
+    torch.set_num_threads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
-    report = dict(status='running', clock_policy='check only' if args.check_only else 'normal boost',
+    report = dict(status='running', clock_policy='check only' if args.check_only else args.clock_policy,
                   torch_version=torch.__version__, torch_cuda=torch.version.cuda,
                   gpu=torch.cuda.get_device_name(0), backend='EFFICIENT_ATTENTION', dtype='fp32',
                   allow_tf32=False, binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                  cpu_threads=torch.get_num_threads(),
                   script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), cases=[])
     report['gpu_environment'] = subprocess.check_output(
         ['nvidia-smi', '-i', '0', '-q'], text=True)
@@ -93,6 +102,9 @@ def run(args):
     try:
         if not args.check_only:
             reset_clocks()
+            if args.clock_policy == 'fixed':
+                for option in ('--lock-memory-clocks=7001,7001', '--lock-gpu-clocks=900,900'):
+                    subprocess.run(['nvidia-smi', '-i', '0', option], check=True, capture_output=True)
             sampler_file = (args.output / 'gpu-samples.csv').open('w')
             sampler = subprocess.Popen([
                 'nvidia-smi', '-i', '0',
@@ -118,6 +130,9 @@ def run(args):
                 output = read_output(inputs / 'O.bin', shape)
                 reference = pytorch_reference(*tensors, causal)
                 torch.testing.assert_close(output, reference, atol=1e-4, rtol=1e-3)
+                weights = (torch.arange(output.numel(), dtype=torch.int64) % 977 + 1).double()
+                expected_checksum = (output.reshape(-1).double() * weights).sum().item()
+                del weights
                 gpu_tensors = [tensor.cuda() for tensor in tensors]
                 with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
                     library = functional.scaled_dot_product_attention(
@@ -128,6 +143,7 @@ def run(args):
                                           for name in ('Q', 'K', 'V')},
                             native_max_abs=(output-reference).abs().max().item(),
                             library_max_abs=(library-reference).abs().max().item(), repeats=[])
+                case['validated_native_checksum'] = expected_checksum
                 report['cases'].append(case)
                 print(f'correctness passed: b={b} h={h} n={n} d={d} causal={causal}', flush=True)
                 if not args.check_only:
@@ -147,7 +163,8 @@ def run(args):
                                 (args.output / f'case-{index}-repeat-{repeat}.txt').write_text(timed.stdout, encoding='utf-8')
                                 with csv_path.open(encoding='utf-8', newline='') as handle:
                                     row, = list(csv.DictReader(handle))
-                                pair['native'] = {name: float(row[name]) for name in ('median_ms', 'min_ms', 'p90_ms')}
+                                pair['native'] = check_native_row(row, expected_checksum)
+                                case['native_math_profile'] = row['dtype']
                             require_ac_power()
                         case['repeats'].append(pair)
                     for implementation in ('native', 'library'):
@@ -177,8 +194,14 @@ def run(args):
             sampler_file.close()
         if sampler is not None and report['status'] == 'complete':
             try:
-                if not load_gpu_samples(args.output / 'gpu-samples.csv'):
+                telemetry = load_gpu_samples(args.output / 'gpu-samples.csv')
+                if not telemetry:
                     raise ValueError('missing gpu telemetry')
+                if args.clock_policy == 'fixed':
+                    active = [row for row in telemetry if int(row['utilization.gpu [%]'].split()[0]) >= 90]
+                    if not active or any(abs(int(row['clocks.current.sm [MHz]'].split()[0])-900) > 18 or
+                                         int(row['clocks.current.memory [MHz]'].split()[0]) != 7001 for row in active):
+                        raise ValueError('fixed clock telemetry does not match 900/7001 mhz')
             except (SystemExit, ValueError, OSError) as error:
                 report.update(status='failed; invalid gpu telemetry', error=str(error))
         try:
@@ -199,6 +222,7 @@ def main():
     parser.add_argument('--binary', type=Path, default=Path('build/Release/flashattn.exe'))
     parser.add_argument('--output', type=Path, required=True, help='new results directory')
     parser.add_argument('--check-only', action='store_true', help='validate all seven shapes without timing')
+    parser.add_argument('--clock-policy', choices=('boost', 'fixed'), default='boost')
     args = parser.parse_args()
     try:
         run(args)

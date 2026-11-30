@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from bench_library import reset_clocks, run, summarize, time_library
+from bench_library import check_native_row, reset_clocks, run, summarize, time_library
 from verify_pytorch import write_tensor
 
 
@@ -17,6 +17,12 @@ BINARY = None
 
 
 class LibraryContract(unittest.TestCase):
+    def test_timed_inputs_must_match_the_validated_output(self):
+        row = dict(checksum='148240', median_ms='1', min_ms='.9', p90_ms='1.1')
+        self.assertEqual(check_native_row(row, 148240)['median_ms'], 1)
+        with self.assertRaisesRegex(RuntimeError, 'did not use the validated inputs'):
+            check_native_row(row, 0)
+
     def test_reset_attempts_both_clocks_after_failure(self):
         with patch('bench_library.subprocess.run') as command:
             command.return_value = subprocess.CompletedProcess([], 1, '', 'denied')
