@@ -39,83 +39,27 @@ $$
 s = \frac{qk^{\top}}{\sqrt{d}}, \qquad p = \text{softmax}(s), \qquad o = pv
 $$
 
-| symbol | meaning | shape |
-|---|---|---|
-| $q$ | queries: what each position looks for | $n \times d$ |
-| $k$ | keys: what each position is matched against | $n \times d$ |
-| $v$ | values: the information combined into the output | $n \times d$ |
-| $s$ | scaled query-key scores | $n \times n$ |
-| $p$ | attention weights after row-wise softmax | $n \times n$ |
-| $o$ | output: the weighted combination of values | $n \times d$ |
+$q$ contains the queries, $k$ the keys, and $v$ the values. the scores $s$
+measure query-key similarity. softmax turns each score row into attention
+weights $p$, and $o$ is the weighted combination of values.
 
-here, $n$ is sequence length and $d$ is the head dimension. each output row
-combines the value rows according to its attention weights. $p$ names the
-weights, not the online-softmax algorithm.
+$n$ is sequence length and $d$ is the head dimension. the inputs and output
+have shape $n \times d$; the full score and weight matrices have shape
+$n \times n$.
 
-why divide by `sqrt(d)`? with roughly independent, unit-variance components,
-the dot-product variance grows with d. dividing by its square root keeps the
-score scale roughly stable, helping prevent softmax from becoming too peaked
-just because the head dimension is larger. for d=64, this means dividing by 8.
+**why divide by $\sqrt{d}$?** the dot-product variance grows with d when
+components are roughly independent with unit variance. scaling keeps scores
+from growing just because the head dimension increases. for d=64, divide by 8.
 
-causal attention masks future key positions to
-negative infinity before softmax; non-causal attention uses every key.
+**softmax:** subtract the row maximum for stability, exponentiate the scores,
+and divide by their sum. that sum is the denominator; it makes each row's
+attention weights add up to one. causal attention masks future scores to
+negative infinity before this step.
 
-### softmax and its denominator
-
-for query row $i$, stable softmax subtracts the row maximum before exponentiation:
-
-$$
-m_i = \max_j s_{ij}, \qquad
-\ell_i = \sum_j e^{s_{ij}-m_i}, \qquad
-p_{ij} = \frac{e^{s_{ij}-m_i}}{\ell_i}
-$$
-
-- $m_i$ keeps exponentials from overflowing. subtracting it preserves the weights.
-- $\ell_i$ is the denominator, the sum of the shifted exponentials.
-- dividing by $\ell_i$ makes the weights in a row sum to one.
-
-### online softmax and rescaling
-
-the fa2 kernel processes one k/v tile at a time. for each query row it keeps
-three running values instead of storing the full score and probability rows:
-
-| running value | meaning | code |
-|---|---|---|
-| $m$ | largest score seen so far | `running_max` |
-| $\ell$ | denominator for the keys seen so far | `running_sum` |
-| $a$ | unnormalized weighted-value sum, an output numerator | `o_fragment` |
-
-for the next tile $t$, the update is:
-
-$$
-m' = \max\left(m,\max_{j \in t}s_j\right), \qquad
-\alpha = e^{m-m'}, \qquad w_j = e^{s_j-m'}
-$$
-
-$$
-\ell' = \alpha\ell + \sum_{j \in t}w_j, \qquad
-a' = \alpha a + \sum_{j \in t}w_jv_j
-$$
-
-the tile weights $w_j$ are still unnormalized. when a new tile raises the
-maximum, $\alpha$ rescales both the old denominator and the old output numerator
-to that new maximum. rescaling only one would give the wrong result.
-
-for example, if the maximum rises from 2 to 3, both old sums are multiplied by
-$e^{-1}$ before adding the new tile. if the maximum stays the same, $\alpha=1$.
-
-start with $m=-\infty$, $\ell=0$, and $a=0$. the first valid tile uses
-$\alpha=0$; fully masked tiles contribute zero. after the last tile, normalize once:
-
-$$
-o = \frac{a}{\ell}
-$$
-
-this is online softmax: update the statistics as tiles arrive. it computes the
-same attention operation, subject to floating-point rounding, without writing
-the full $s$ or $p$ matrices to global memory. later kernels use equivalent
-base-2 exponentials. see [the optimization guide](optimizations.md) for how
-each implementation changes the work around these updates.
+**online softmax:** process k/v tiles while keeping a running maximum,
+denominator, and weighted-value sum. if the maximum changes, rescale the
+previous sums before merging the next tile. normalize once at the end,
+avoiding full score and weight matrices in global memory.
 
 <p align="center">
   <img src="assets/readme/tiling.png" alt="tiled flash attention dataflow between global memory and on-chip memory" width="500" />
@@ -131,6 +75,12 @@ rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64 for both modes. normal boost,
 median of three run medians, with 30 warmups and 100 timed iterations per
 implementation in each run. lower latency is better. each fa2 row adds one
 change to the previous fa2 row; the rejected tensor trial is included for comparison.
+
+![fa2 progression comparing causal and non-causal latency](assets/optimizations/latency-progression.svg)
+
+each point is a cumulative fa2 implementation. lower-left is faster in both
+modes; both axes use logarithmic scales. close changes share labels so the
+chart stays readable. the table retains every measured result.
 
 | implementation | causal, ms | causal, gflop/s | non-causal, ms | non-causal, gflop/s |
 |---|---:|---:|---:|---:|
@@ -169,9 +119,6 @@ normalization, batch/head and query-block parallelism, sliced-q warp ownership,
 and coalesced k/v loads. those are starting features, not new speedup claims.
 
 each accepted kernel has its own cumulative file in `src/fa2/`.
-[the optimization guide](optimizations.md) explains each change, why it was
-chosen, measured before/after results, and the tradeoffs. raw run conditions
-and full measurements remain in the local results log.
 
 | # | optimization | what it does |
 |---|---|---|
@@ -327,11 +274,11 @@ an older executable if that check fails.
 ## detailed logs
 
 start with [the optimization guide](optimizations.md) for the before/after
-explanations, coloured result charts, and annotated profiler evidence.
+explanations, coloured result charts, and annotated profiler screenshots.
 
 for each optimization's rationale, repeated timings, gflop/s, gpu sol,
 screenshots, correctness checks, tradeoffs, and keep/reject decision, see the
-local `OPTIMIZATION_RESULTS.md` file. raw evidence is under `results/`. the log
+local `OPTIMIZATION_RESULTS.md` file. raw measurements are under `results/`. the log
 and raw artifacts stay local and are ignored by git; this readme contains the
 public summary.
 

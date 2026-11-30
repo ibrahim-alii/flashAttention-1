@@ -3,11 +3,11 @@
 this guide follows the cumulative kernels in `src/fa2/`. each accepted file
 starts from the previous one. the tensor-core trial is separate and rejected
 as the default. [the readme](README.md#the-flash-attention-formula) explains
-the attention formula and running softmax state.
+the attention formula and online softmax.
 
 quick links: [baseline](#what-already-existed-in-the-baseline) ·
 [latency chart](#latency-progression) ·
-[profile metrics](#evidence-behind-the-changes) ·
+[profile metrics](#profile-metrics) ·
 [accepted changes](#register-residency-and-compile-time-specialization) ·
 [tensor trial](#tensor-core-qk-prototype)
 
@@ -34,12 +34,17 @@ comparisons, checks, raw artifact paths, and rejected variants.
 
 ![causal and non-causal fa2 latency by descriptive optimization name](assets/optimizations/latency-progression.svg)
 
-teal marks accepted changes, blue marks the current default, and coral marks
-the rejected tensor trial. labels and marker shapes also identify the outcome.
-the shared linear scale shows the size of the reductions; the paired charts
-below show smaller differences and repeat variation.
+each point compares causal latency with non-causal latency. lower-left is
+faster in both modes. both axes are logarithmic, making the early and later
+changes visible together. close changes share labels; the tables below keep
+their separate results.
 
-## evidence behind the changes
+blue marks accepted implementations, an outlined point marks the baseline,
+and a red cross marks the rejected tensor trial. the connecting line follows
+implementation order; it is not a fitted performance curve. this same chart
+appears in the readme.
+
+## profile metrics
 
 ![four before/after profiler comparisons, including the tensor regression](assets/optimizations/profile-changes.svg)
 
@@ -98,7 +103,7 @@ thread, while achieved occupancy falls from 65.84% to 49.28%.
 
 ![after: red boxes identify zero local-load and local-store counters](assets/optimizations/register-after.svg)
 
-**decision:** keep. lower occupancy is acceptable here because latency improves.
+lower occupancy is acceptable here because latency improves.
 specialization also changes loop/address overhead, so the entire speedup cannot
 be attributed to local memory alone. later cumulative kernels can spill again.
 
@@ -124,7 +129,7 @@ update described in the readme. online softmax itself was already present.
 **proof:** static exponential instruction sites fall from 34 to 33; registers
 fall from 80 to 79. these are compiled instruction sites, not dynamic counts.
 
-**decision:** keep the simpler update. the matched headline series has a small
+the matched headline series has a small
 non-causal gain and no causal gain. the original d=128 guard was 0.2% slower.
 a separate lane-owned score/softmax trial was rejected: its screening run was
 6.14% slower despite fewer exponentials and higher occupancy.
@@ -152,7 +157,7 @@ coalesced; this change reduces how often data is loaded and consumed.
 16,777,216. global-load requests fall from 4,227,072 to 2,129,920.
 local loads and stores remain zero in this capture.
 
-**decision:** keep. more query/output state uses more registers and lowers
+more query/output state uses more registers and lowers
 occupancy, but reusing k/v reduces the measured latency.
 
 ## causal tile skipping
@@ -176,7 +181,7 @@ needs all keys, so it has no corresponding tiles to skip.
 **proof:** in the n=2048 causal profile, shared-load instructions fall from
 268,435,456 to 136,314,880, about 49% fewer. non-causal load counts stay unchanged.
 
-**decision:** keep. the causal gain is measured; the non-causal difference is
+the causal gain is measured; the non-causal difference is
 too small to claim a useful gain. compute sol also falls in the causal profile
 because less work executes, showing why sol alone is not the acceptance test.
 
@@ -203,7 +208,7 @@ load/compute overlap where the resource cost pays off.
 557,056; direct global-to-shared requests rise from zero to 524,288. shared-load
 instructions stay at 16,777,216. logical k/v input bytes are unchanged.
 
-**decision:** keep the per-dimension configuration. d=64 shared memory rises
+d=64 shared memory rises
 from 16 to 32 kib. forcing two buffers at d=128 regressed its screening result
 by 13.68%, so that option was rejected. the selected d=128 path has a 24-byte
 spill frame but improves its original full-suite guard by 8.76%.
@@ -232,7 +237,7 @@ instructions. removing one repeated communication step targets that work.
 **proof:** executed shuffles fall to 41,943,040, 16.67% fewer. shared-load
 instructions stay unchanged, with 128 registers and no d=64 local traffic.
 
-**decision:** keep. the gain comes with the same ownership and memory layout.
+the gain comes with the same ownership and memory layout.
 24 finite-input comparisons were bitwise identical to the preceding kernel;
 the recorded accuracy and sanitizer checks also pass.
 
@@ -258,7 +263,7 @@ the denominator and output numerator must use the same converted scale.
 **proof:** non-causal multiply instructions fall from 34,373,632 to
 25,722,880. shuffle and special-function instruction counts stay unchanged.
 
-**decision:** keep the subnormal-preserving helper. a flush-to-zero variant
+a flush-to-zero variant
 lost tiny weights that mattered when multiplied by large values, so it was
 rejected. all seven final full-suite fa2 cases improve, with a small headline
 gain of about 1.5% non-causal and 1.7% causal.
@@ -287,7 +292,7 @@ query reuse of each k/v tile. this refines the existing query partitioning.
 special-function instructions halve; shared-load instructions stay unchanged.
 the reduction takes four shuffle steps instead of five.
 
-**decision:** keep. paired boost latency falls 40.12% causal and 40.66%
+paired boost latency falls 40.12% causal and 40.66%
 non-causal; all seven full-suite fa2 cases improve. this introduces 24-byte
 and 88-byte compiler spill frames at d=64 and d=128. measured local traffic is
 accepted because the complete kernels are faster.
@@ -325,7 +330,7 @@ fp32 error limits. this is an experiment, not a complete tensor-core fa2 path.
 
 ![tensor qk capture: red boxes identify low sol and the remaining scalar pv load](assets/optimizations/tensor-sol.svg)
 
-**decision:** reject as the default. it passes 60 reference cases, 24 extra
+**result:** rejected as the default. it passes 60 reference cases, 24 extra
 accuracy cases, 90 boundary cases, and eight sanitizer runs, with no measured
 allocation leaks. however, boost latency rises 3.97% causal and 2.40%
 non-causal. all seven fixed-clock regression cases are slower; n=1024 d=128
@@ -337,23 +342,6 @@ scalar operations or the presence of hmma instructions do not prove a speedup.
 
 **remaining:** redesign the tensor/shared-memory layout and investigate
 tensor-core pv. neither is implemented or measured. main retains subwarp tiling.
-
-## correctness and evidence
-
-accepted changes were checked against references, boundary shapes, sanitizer
-tools, and allocation-leak checks. the suite later expanded from six to seven
-shapes and from 51 to 60 reference cases. original acceptance records retain
-their actual counts; they are not relabeled as passing checks added later.
-
-the screenshots above are real nsight captures. red boxes and lowercase labels
-are vector overlays; the embedded source screenshots are unchanged. profiler
-clock warnings concern nsight-managed clocks; these captures use external
-900/7001 mhz locks, with reported frequencies and telemetry recorded locally.
-
-the local `OPTIMIZATION_RESULTS.md` is the experiment journal. it links the
-repeat medians, p90, telemetry, source/binary hashes, raw profiler reports, and
-keep/reject records under `results/`. the guide includes selected evidence so
-its images do not depend on ignored local result folders.
 
 ## paper and implementation scope
 
