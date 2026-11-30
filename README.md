@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="assets/readme/title.png" alt="flash attention" width="680" />
+  <img src="assets/readme/title-cropped.svg" alt="flash attention" width="680" />
 </p>
 
 <p align="center">
-  attention from scratch in cuda, from a scalar baseline to measured kernel optimizations.
+  flash attention from scratch in cuda, from a scalar baseline to measured kernel optimizations.
 </p>
 
 <p align="center">
   <a href="#what-is-flash-attention">overview</a> &middot;
-  <a href="#the-attention-formula">the math</a> &middot;
+  <a href="#the-flash-attention-formula">the math</a> &middot;
   <a href="#results">results</a> &middot;
   <a href="#optimizations">optimizations</a> &middot;
   <a href="#build-and-test">getting started</a> &middot;
@@ -31,8 +31,9 @@ with fewer non-matmul operations and less communication between warps.
 [the paper](https://tridao.me/publications/flash2/flash2.pdf) describes that work
 partitioning; this project builds and measures its own cuda implementations.
 
-## the attention formula
+## the flash attention formula
 
+flash attention computes the standard attention formula using tiled memory access.
 for one head, q, k, and v each have shape n x d:
 
 <p align="center">
@@ -65,30 +66,34 @@ negative infinity before softmax; non-causal attention uses every key.
 
 rtx 3060 laptop, fp32, b=4 h=8, n=512, d=64 for both modes. normal boost,
 median of three run medians, with 30 warmups and 100 timed iterations per
-implementation in each run. lower latency is better.
+implementation in each run. lower latency is better. each fa2 row adds one
+change to the previous fa2 row; the rejected tensor trial is included for comparison.
 
-| # | implementation | causal, ms | causal, gflop/s | non-causal, ms | non-causal, gflop/s |
-|---|---|---:|---:|---:|---:|
-| - | naive | 4.229 | 253.90 | 6.857 | 313.19 |
-| - | fa1 | 17.461 | 61.49 | 33.979 | 63.20 |
-| 00 | original fa2 | 8.023 | 133.84 | 8.530 | 251.74 |
-| 01 | register residency | 3.511 | 305.80 | 3.616 | 593.87 |
-| 02 | online-softmax update | 3.524 | 304.70 | 3.587 | 598.67 |
-| 03 | register tiling | 2.888 | 371.77 | 3.006 | 714.29 |
-| 04 | causal tile skipping | 1.603 | 669.82 | 3.005 | 714.55 |
-| 05 | async staging and double buffering | 1.472 | 729.25 | 2.774 | 774.15 |
-| 06 | warp all-reduce | 1.332 | 806.09 | 2.500 | 858.96 |
-| 07 | base-2 softmax | 1.320 | 813.48 | 2.457 | 874.18 |
-| 08 | subwarp query tiling | 0.795 | 1351.28 | 1.455 | 1475.84 |
+| implementation | causal, ms | causal, gflop/s | non-causal, ms | non-causal, gflop/s |
+|---|---:|---:|---:|---:|
+| naive attention | 4.229 | 253.90 | 6.857 | 313.19 |
+| flash attention 1 | 17.461 | 61.49 | 33.979 | 63.20 |
+| flash attention 2, baseline | 8.023 | 133.84 | 8.530 | 251.74 |
+| fa2 + register residency | 3.511 | 305.80 | 3.616 | 593.87 |
+| fa2 + online-softmax update | 3.524 | 304.70 | 3.587 | 598.67 |
+| fa2 + register tiling | 2.888 | 371.77 | 3.006 | 714.29 |
+| fa2 + causal tile skipping | 1.603 | 669.82 | 3.005 | 714.55 |
+| fa2 + async staging and double buffering | 1.472 | 729.25 | 2.774 | 774.15 |
+| fa2 + warp all-reduce | 1.332 | 806.09 | 2.500 | 858.96 |
+| fa2 + base-2 softmax | 1.320 | 813.48 | 2.457 | 874.18 |
+| fa2 + subwarp query tiling | 0.797 | 1347.78 | 1.452 | 1478.95 |
+| fa2 + tensor qk, rejected | 0.828 | 1296.31 | 1.487 | 1444.32 |
 
-kernel 08 is the latest accepted fa2 implementation. these naive, fa1, and fa2
+subwarp query tiling is the latest accepted fa2 implementation. these naive, fa1, and fa2
 kernels are educational implementations, separate from optimized library
-attention. library performance measurements remain pending.
+attention. the separately measured library comparison is below.
 
-kernels 00-06 use matched backfill measurements. kernels 07-08 use fresh
-alternating pairs against their preceding kernel. all headline runs interleave
-naive/fa1/fa2 with matching counts; naive/fa1 rows use the kernel 06 runs.
-fixed 900/7001 mhz comparisons remain in the detailed local log.
+the baseline through warp all-reduce use matched backfill measurements. base-2
+softmax uses fresh alternating pairs against its preceding kernel. all headline
+runs interleave naive/fa1/fa2 with matching counts; naive/fa1 rows come from the
+warp all-reduce runs.
+the subwarp and tensor rows use fresh matched pairs; earlier subwarp acceptance
+measurements remain in the local log. fixed 900/7001 mhz comparisons remain there too.
 
 effective gflop/s uses the two matrix-product operation counts divided by total
 attention time, including softmax and reductions. causal uses half the dense
@@ -128,12 +133,14 @@ wmma computes `qk^t` using three tf32 products with fp32 accumulation; softmax a
 90 boundary cases, and eight sanitizer checks, with zero allocation leaks.
 it changes query ownership and stores a score tile in shared memory.
 
-its math profile is `fp32_tf32x3_qk`. performance measurements and nsight captures are being evaluated; no speedup
-is claimed. d=128 reaches 254 registers per thread and
-uses 52 kib of shared memory. kernel 08 remains the default on main.
+its math profile is `fp32_tf32x3_qk`. under boost, it takes 3.97% more time
+for causal and 2.40% more for non-causal attention. all seven fixed-clock
+regression cases are slower; n=1024 d=128 takes 3.08 times as long.
 
-next are tensor-core performance validation and, afterward, the output product.
-shared-memory layout changes and further ptx remain conditional on profiling.
+nsight shows non-causal compute sol falling from 86.54% to 47.98% and achieved
+occupancy from 32.60% to 8.32%, with more shared-memory bank conflicts. this
+prototype is rejected as the default; kernel 08 stays on main. tensor-core
+layout and the output product need a separate measured experiment before adoption.
 
 ## build and test
 
@@ -238,7 +245,19 @@ run in separate processes, so this is not an interleaved single-process test.
 cuda events exclude transfers and reference calculations. native output is
 preallocated; sdpa manages its output and workspace through pytorch's allocator
 inside the call. these are gpu api timings, not isolated profiler durations.
-library performance results are pending; no library speed ratio is claimed yet.
+the verified normal-boost results use a fresh fa2 control with these inputs:
+
+| implementation | causal, ms | causal, gflop/s | non-causal, ms | non-causal, gflop/s |
+|---|---:|---:|---:|---:|
+| fa2, subwarp query tiling | 0.886 | 1212.40 | 1.623 | 1322.82 |
+| pytorch memory-efficient sdpa | 0.538 | 1994.14 | 0.791 | 2714.92 |
+
+these are medians of three run medians. the non-causal native run medians span
+10.60%, so treat boost ratios as approximate. the controlled 900/7001 mhz run
+also favors the library in all seven cases; its per-shape results and repeat
+samples are in the detailed log. use `--clock-policy fixed` to reproduce that
+policy. every timed native checksum must match the validated inputs; rebuild
+an older executable if that check fails.
 
 ## detailed logs
 
