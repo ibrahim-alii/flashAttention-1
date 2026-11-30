@@ -81,7 +81,7 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 
 | change | purpose and status |
 |---|---|
-| causal tile skipping | skip fully future tiles before k/v loads and dot products; planned for causal workloads only |
+| causal tile skipping | stage 04 implemented for causal workloads; correctness checks pass, paired timings and profiling pending |
 | double buffering | overlap the next k/v load with current computation; planned experiment with extra shared-memory and synchronization costs |
 | tensor cores using wmma/mma | accelerate both matrix products; separate fp16/bf16 or tf32 accuracy and performance baseline required |
 | vectorized loads | reduce load instruction count if the profile supports it |
@@ -89,7 +89,7 @@ sanitizer checks. allocation and benchmark leak checks report zero bytes leaked.
 | async copies | test global-to-shared copies if load latency or copy instructions warrant it; may be used with double buffering |
 | handwritten ptx | address a specific generated-code problem if one is identified |
 
-all planned gains are unmeasured. stage 03 remains the latest accepted kernel.
+all experimental gains are unmeasured. stage 03 remains the latest accepted kernel.
 
 ## build and test
 
@@ -119,6 +119,11 @@ stages remain available for comparisons; the default build uses stage 03.
 | 01 | `src/fa2/01_register_residency.cu` | stage 00 plus register residency |
 | 02 | `src/fa2/02_online_softmax.cu` | stage 01 plus the softmax update |
 | 03 | `src/fa2/03_register_tiling.cu` | stage 02 plus two query rows per warp |
+| 04, experimental | `src/fa2/04_causal_tile_skipping.cu` | stage 03 plus skipping fully future causal tiles |
+
+stage 04 passes all four test targets, 90 boundary cases, and all four sanitizer
+tools, with zero leaked bytes in the benchmark check. timing and profiler
+evidence are pending; it is available through `-DFA2_STAGE=04_causal_tile_skipping`.
 
 build a stage in its own directory, then use the same tests and run options:
 

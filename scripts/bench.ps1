@@ -6,7 +6,7 @@ param(
     [string]$Preset = "default",
     [ValidateRange(1, 10000)]
     [int]$ClockMHz = 900,
-    [ValidateSet('00_baseline', '01_register_residency', '02_online_softmax', '03_register_tiling')]
+    [ValidateSet('00_baseline', '01_register_residency', '02_online_softmax', '03_register_tiling', '04_causal_tile_skipping')]
     [string]$Fa2Stage = "03_register_tiling"
 )
 
